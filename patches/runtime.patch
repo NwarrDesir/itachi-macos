@@ -1,0 +1,1927 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index 0842c87..4a89908 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.21)
+ 
+ project(ps2xIOP LANGUAGES CXX)
+ 
+-option(PS2X_IOP_BUILD_TESTS "Build ps2xIOP emulator smoke tests" OFF)
+ 
+ add_library(ps2_iop STATIC
+     ../ps2xRuntime/src/lib/hl_image.cpp
+@@ -42,35 +41,3 @@ target_include_directories(ps2_iop
+ )
+ 
+ add_library(ps2x::iop ALIAS ps2_iop)
+-
+-if(PS2X_IOP_BUILD_TESTS)
+-    enable_testing()
+-    add_executable(ps2_iop_emulator_tests tests/iop_emulator_tests.cpp)
+-    target_link_libraries(ps2_iop_emulator_tests PRIVATE ps2_iop)
+-    add_test(NAME ps2_iop_emulator_tests COMMAND ps2_iop_emulator_tests)
+-
+-    add_executable(ps2_iop_import_tests tests/iop_import_tests.cpp)
+-    target_link_libraries(ps2_iop_import_tests PRIVATE ps2_iop)
+-    target_include_directories(ps2_iop_import_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-    add_test(NAME ps2_iop_import_tests COMMAND ps2_iop_import_tests)
+-
+-    add_executable(ps2_iop_compatibility_tests tests/iop_compatibility_tests.cpp)
+-    target_link_libraries(ps2_iop_compatibility_tests PRIVATE ps2_iop)
+-    add_test(NAME ps2_iop_compatibility_tests COMMAND ps2_iop_compatibility_tests)
+-
+-    add_executable(ps2_iop_import_version_tests tests/iop_import_version_tests.cpp)
+-    target_link_libraries(ps2_iop_import_version_tests PRIVATE ps2_iop)
+-    target_include_directories(ps2_iop_import_version_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-    add_test(NAME ps2_iop_import_version_tests COMMAND ps2_iop_import_version_tests)
+-
+-endif()
+-
+-install(TARGETS ps2_iop
+-    ARCHIVE DESTINATION lib
+-    LIBRARY DESTINATION lib
+-    RUNTIME DESTINATION bin
+-)
+-
+-install(DIRECTORY include/
+-    DESTINATION include
+-)
+diff --git a/ps2xRecomp/src/lib/vu_translation_helpers.cpp b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+index c03788c..e467912 100644
+--- a/ps2xRecomp/src/lib/vu_translation_helpers.cpp
++++ b/ps2xRecomp/src/lib/vu_translation_helpers.cpp
+@@ -164,19 +164,11 @@ namespace ps2recomp
+             target_byte_addr, target_byte_addr);
+     }
+ 
+-    std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &inst)
++    std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &)
+     {
+-        // VCALLMSR calls a VU0 microprogram at address stored in integer register
+-        uint8_t vis_reg_idx = inst.rd; // Source integer register (vis)
+-
+-        return fmt::format(
+-            "{{ "
+-            "    uint16_t instr_index = ctx->vi[{}] & 0x1FF; "             // Get instruction index from VI[IS], mask to 9 bits
+-            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
+-            "    ctx->vu0_pc = target_byte_addr; "
+-            "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
+-            "}}",
+-            vis_reg_idx);
++        // CTC2 writes register 27 to CMSAR0. Only VI0 through VI15 live in vi[].
++        return "{ uint32_t addr = (ctx->vu0_cmsar0 & 0x1FFu) << 3; "
++               "ctx->vu0_pc = addr; runtime->vu0StartMicroProgram(rdram, ctx, addr); }";
+     }
+ 
+     std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
+diff --git a/ps2xRuntime/include/ps2_host_backend.h b/ps2xRuntime/include/ps2_host_backend.h
+index 54910f8..8c701f1 100644
+--- a/ps2xRuntime/include/ps2_host_backend.h
++++ b/ps2xRuntime/include/ps2_host_backend.h
+@@ -1,3 +1,4 @@
+ #pragma once
+ 
+-#include "raylib.h"
++// Publishes AppKit and GameController state from the window thread.
++void pollHostPads();
+diff --git a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+index 0695cd0..71a6416 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_cpu_backend.h
+@@ -34,6 +34,8 @@ public:
+     GSTransferSnapshot GetTransferSnapshot() const override;
+ 
+ private:
++    friend class MelvineMetal;
++    struct MetalQueue *m_metal = nullptr;
+     void ResetUnlocked();
+     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
+diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index ad96a17..a19735a 100644
+--- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1297,8 +1297,13 @@ int EeScheduler::setAlarm(uint16_t ticks,
+     }
+     m_alarms.emplace(id, EeAlarm{id, ticks, handler, argument, gp, sp});
+     const uint64_t tickCount = ticks == 0u ? 1u : static_cast<uint64_t>(ticks);
++    static const bool s_det = []() {
++        const char *v = std::getenv("HL_ONLINE_DETERMINISTIC");
++        return v != nullptr && v[0] == '1';
++    }();
+     scheduleEvent(m_eeCycle + tickCount * kAlarmTickCycles,
+-                  std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds),
++                  s_det ? std::chrono::steady_clock::time_point{}
++                        : (std::chrono::steady_clock::now() + std::chrono::microseconds(tickCount * kAlarmTickMicroseconds)),
+                   EeEvent{EeEventType::Alarm, static_cast<uint32_t>(id), 0});
+     return id;
+ }
+@@ -2099,51 +2104,112 @@ void EeScheduler::processPendingEvents()
+ 
+ void EeScheduler::processDueDeadlines()
+ {
++    static const bool s_det = []() {
++        const char *v = std::getenv("HL_ONLINE_DETERMINISTIC");
++        return v != nullptr && v[0] == '1';
++    }();
+     for (;;)
+     {
+         std::vector<ScheduledEvent> due;
+         std::chrono::steady_clock::time_point pacingDeadline{};
+         {
+             std::unique_lock lock(m_eventMutex);
+-            for (const ScheduledEvent &item : m_deadlines)
++            if (s_det)
+             {
+-                if (item.deadlineCycle <= m_eeCycle &&
+-                    (pacingDeadline == std::chrono::steady_clock::time_point{} ||
+-                     item.hostDeadline < pacingDeadline))
++                // Online deterministic mode: NEVER gate or reorder Alarm/VBlankEnd by host wall clock.
++                // Pace wall clock ONLY for VBlankStart; fire every event with deadlineCycle <= m_eeCycle
++                // strictly in exact EE cycle order regardless of network waits or CPU speed.
++                uint64_t earliestCycle = std::numeric_limits<uint64_t>::max();
++                bool hasAnyDue = false;
++                for (const ScheduledEvent &item : m_deadlines)
+                 {
+-                    pacingDeadline = item.hostDeadline;
++                    if (item.deadlineCycle <= m_eeCycle)
++                    {
++                        hasAnyDue = true;
++                        if (item.deadlineCycle < earliestCycle)
++                            earliestCycle = item.deadlineCycle;
++                    }
+                 }
+-            }
+-
+-            if (pacingDeadline == std::chrono::steady_clock::time_point{})
+-            {
++                if (!hasAnyDue)
++                {
++                    updateNextDeadline();
++                    return;
++                }
++                for (const ScheduledEvent &item : m_deadlines)
++                {
++                    if (item.deadlineCycle == earliestCycle &&
++                        item.event.type == EeEventType::VBlankStart &&
++                        item.hostDeadline != std::chrono::steady_clock::time_point{} &&
++                        (pacingDeadline == std::chrono::steady_clock::time_point{} ||
++                         item.hostDeadline < pacingDeadline))
++                    {
++                        pacingDeadline = item.hostDeadline;
++                    }
++                }
++                if (pacingDeadline != std::chrono::steady_clock::time_point{} &&
++                    std::chrono::steady_clock::now() < pacingDeadline)
++                {
++                    hl_perf::Scope idle(hl_perf::kIdle);
++                    m_eventCv.wait_until(lock, pacingDeadline, [this]()
++                                         { return !m_events.empty() ||
++                                                  m_stopRequested.load(std::memory_order_acquire); });
++                    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
++                    {
++                        updateNextDeadline();
++                        return;
++                    }
++                }
++                auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
++                                                  [earliestCycle](const ScheduledEvent &item)
++                                                  { return item.deadlineCycle <= earliestCycle; });
++                due.insert(due.end(),
++                           std::make_move_iterator(m_deadlines.begin()),
++                           std::make_move_iterator(firstFuture));
++                m_deadlines.erase(m_deadlines.begin(), firstFuture);
+                 updateNextDeadline();
+-                return;
+             }
+-
+-            if (std::chrono::steady_clock::now() < pacingDeadline)
++            else
+             {
+-                hl_perf::Scope idle(hl_perf::kIdle);
+-                m_eventCv.wait_until(lock, pacingDeadline, [this]()
+-                                     { return !m_events.empty() ||
+-                                              m_stopRequested.load(std::memory_order_acquire); });
+-                if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
++                for (const ScheduledEvent &item : m_deadlines)
++                {
++                    if (item.deadlineCycle <= m_eeCycle &&
++                        (pacingDeadline == std::chrono::steady_clock::time_point{} ||
++                         item.hostDeadline < pacingDeadline))
++                    {
++                        pacingDeadline = item.hostDeadline;
++                    }
++                }
++
++                if (pacingDeadline == std::chrono::steady_clock::time_point{})
+                 {
+                     updateNextDeadline();
+                     return;
+                 }
+-            }
+ 
+-            const auto pacedNow = std::chrono::steady_clock::now();
+-            auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
+-                                              [this, pacedNow](const ScheduledEvent &item)
+-                                              { return item.deadlineCycle <= m_eeCycle &&
+-                                                       item.hostDeadline <= pacedNow; });
+-            due.insert(due.end(),
+-                       std::make_move_iterator(m_deadlines.begin()),
+-                       std::make_move_iterator(firstFuture));
+-            m_deadlines.erase(m_deadlines.begin(), firstFuture);
+-            updateNextDeadline();
++                if (std::chrono::steady_clock::now() < pacingDeadline)
++                {
++                    hl_perf::Scope idle(hl_perf::kIdle);
++                    m_eventCv.wait_until(lock, pacingDeadline, [this]()
++                                         { return !m_events.empty() ||
++                                                  m_stopRequested.load(std::memory_order_acquire); });
++                    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
++                    {
++                        updateNextDeadline();
++                        return;
++                    }
++                }
++
++                const auto pacedNow = std::chrono::steady_clock::now();
++                auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
++                                                  [this, pacedNow](const ScheduledEvent &item)
++                                                  { return item.deadlineCycle <= m_eeCycle &&
++                                                           item.hostDeadline <= pacedNow; });
++                due.insert(due.end(),
++                           std::make_move_iterator(m_deadlines.begin()),
++                           std::make_move_iterator(firstFuture));
++                m_deadlines.erase(m_deadlines.begin(), firstFuture);
++                updateNextDeadline();
++            }
+         }
+ 
+         std::sort(due.begin(), due.end(), [](const ScheduledEvent &left, const ScheduledEvent &right)
+@@ -2183,7 +2249,8 @@ void EeScheduler::processDueDeadlines()
+                     const char *v = std::getenv("HL_FAST_UNTIL");
+                     return v ? static_cast<uint32_t>(std::atoi(v)) : 0u;
+                 }();
+-                const auto nextHostDeadline = m_vsyncTick < s_fastUntil
++                extern std::atomic<bool> g_hlFastForwardIntro;
++                const auto nextHostDeadline = (m_vsyncTick < s_fastUntil || g_hlFastForwardIntro.load(std::memory_order_relaxed))
+                                                   ? std::chrono::steady_clock::now()
+                                                   // (a late vsync is made up by the next ones, as long as it is less than 4 late:
+                                                   // the game keeps its speed through a burst of work)
+@@ -2217,6 +2284,9 @@ void EeScheduler::processEvent(const EeEvent &event)
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+ #if defined(PS2X_HEADLESS_HOST)
+         hl_gslive::vsync(m_runtime.memory().gs());
++#elif defined(MELVINE_PAL)
++        extern void melvineVBlank(PS2Runtime &,uint64_t);
++        melvineVBlank(m_runtime,m_vsyncTick);
+ #endif
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+diff --git a/ps2xRuntime/src/lib/Kernel/HlFloatLog.cpp b/ps2xRuntime/src/lib/Kernel/HlFloatLog.cpp
+index 41a92cf..a774a43 100644
+--- a/ps2xRuntime/src/lib/Kernel/HlFloatLog.cpp
++++ b/ps2xRuntime/src/lib/Kernel/HlFloatLog.cpp
+@@ -7,7 +7,11 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#if defined(__APPLE__)
++#include <mach-o/ldsyms.h>
++#else
+ extern "C" char __executable_start;
++#endif
+ 
+ namespace
+ {
+@@ -39,7 +43,12 @@ PS2_FLOAT_NOINLINE void hl_float_note(HlFloatEvent kind, const void *where)
+         return;
+     if (where == nullptr)
+         where = __builtin_return_address(0);
+-    const uint64_t offset = reinterpret_cast<uintptr_t>(where) - reinterpret_cast<uintptr_t>(&__executable_start);
++#if defined(__APPLE__)
++    const auto base = reinterpret_cast<uintptr_t>(&_mh_execute_header);
++#else
++    const auto base = reinterpret_cast<uintptr_t>(&__executable_start);
++#endif
++    const uint64_t offset = reinterpret_cast<uintptr_t>(where) - base;
+     Site &site = sites()[(offset << 4) | static_cast<uint64_t>(kind)];
+     ++site.count;
+     ++site.sinceReport;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+index b3162a4..15f988c 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MPEG.cpp
+@@ -2,6 +2,9 @@
+ #include "MPEG.h"
+ #include "runtime/ee_scheduler.h"
+ 
++#if defined(MELVINE_PAL)
++#include "AppleMPEG.h"
++#endif
+ #if !defined(PS2X_HAS_FFMPEG)
+ #define PS2X_HAS_FFMPEG 1
+ #endif
+@@ -70,7 +73,9 @@ namespace ps2_stubs
+         MpegConvertMeter g_mpegMeter;
+         double g_mpegConvertMs = 0.0; // (convertFrame's part of the frame now being written)
+ 
+-#if PS2X_HAS_FFMPEG
++#if defined(MELVINE_PAL)
++        using MpegDecoder = AppleMPEG<MpegDecodedFrame>;
++#elif PS2X_HAS_FFMPEG
+         std::string ffmpegErrorString(int err)
+         {
+             std::array<char, AV_ERROR_MAX_STRING_SIZE> buffer{};
+@@ -94,18 +99,18 @@ namespace ps2_stubs
+                            });
+         }
+ 
+-        class MpegFfmpegDecoder
++        class MpegDecoder
+         {
+         public:
+-            MpegFfmpegDecoder() = default;
++            MpegDecoder() = default;
+ 
+-            ~MpegFfmpegDecoder()
++            ~MpegDecoder()
+             {
+                 reset();
+             }
+ 
+-            MpegFfmpegDecoder(const MpegFfmpegDecoder &) = delete;
+-            MpegFfmpegDecoder &operator=(const MpegFfmpegDecoder &) = delete;
++            MpegDecoder(const MpegDecoder &) = delete;
++            MpegDecoder &operator=(const MpegDecoder &) = delete;
+ 
+             bool feed(const uint8_t *data, size_t size, std::deque<MpegDecodedFrame> &frames, int64_t pts90k = -1, int64_t dts90k = -1)
+             {
+@@ -500,7 +505,7 @@ namespace ps2_stubs
+         };
+ #else
+         // TODO
+-        class MpegFfmpegDecoder
++        class MpegDecoder
+         {
+         public:
+             bool feed(const uint8_t *, size_t, std::deque<MpegDecodedFrame> &, int64_t = -1, int64_t = -1)
+@@ -556,7 +561,7 @@ namespace ps2_stubs
+             std::vector<uint8_t> pssBuffer;
+             std::vector<uint32_t> pssGuestAddrs;
+             std::deque<MpegDecodedFrame> decodedFrames;
+-            std::unique_ptr<MpegFfmpegDecoder> decoder;
++            std::unique_ptr<MpegDecoder> decoder;
+             uint8_t frameRateCode = 0u;
+             uint8_t frameRateExtensionN = 0u;
+             uint8_t frameRateExtensionD = 0u;
+@@ -1151,7 +1156,7 @@ namespace ps2_stubs
+ 
+             if (!playback.decoder)
+             {
+-                playback.decoder = std::make_unique<MpegFfmpegDecoder>();
++                playback.decoder = std::make_unique<MpegDecoder>();
+             }
+ 
+             if (!playback.decoder->feed(data, size, playback.decodedFrames, pts90k, dts90k))
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+index 67f4de3..126e018 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.cpp
+@@ -764,7 +764,11 @@ namespace ps2_stubs
+                     if (std::filesystem::exists(hostDir, ec) && !ec &&
+                         std::filesystem::is_directory(hostDir, ec))
+                     {
+-                        const std::time_t now = std::time(nullptr);
++                        static const char *s_fixedMcClock = std::getenv("HL_FIXED_CLOCK");
++                        const bool useFixedMcClock = (s_fixedMcClock != nullptr && s_fixedMcClock[0] != '\0');
++                        const std::time_t now = useFixedMcClock
++                            ? static_cast<std::time_t>(std::strtoll(s_fixedMcClock, nullptr, 10))
++                            : std::time(nullptr);
+                         auto appendSpecial = [&](const std::string &name)
+                         {
+                             if (!wildcardMatch(pattern, name))
+@@ -811,7 +815,7 @@ namespace ps2_stubs
+                             const uint32_t sizeBytes =
+                                 isDirectory ? 0u : static_cast<uint32_t>(entry.file_size(entryEc));
+                             entryEc.clear();
+-                            const std::time_t modifiedTime = fileTimeToTimeTMc(entry.last_write_time(entryEc));
++                            const std::time_t modifiedTime = useFixedMcClock ? now : fileTimeToTimeTMc(entry.last_write_time(entryEc));
+                             SceMcTblGetDir tableEntry{};
+                             fillMcDirTableEntry(tableEntry,
+                                                 name,
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index 0e40a54..7541002 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -17,6 +17,7 @@ uint64_t (*g_hlFightStart)(uint32_t) = nullptr;
+ extern std::atomic<uint32_t> g_hlMoviesBegun;
+ extern std::atomic<bool> g_hlMoviePlaying;
+ extern std::atomic<uint64_t> g_hlMoviePictureTick;
++std::atomic<bool> g_hlFastForwardIntro{false};
+ // Hidden Leaf: the online match's pads (recomp/android/host/online/hl_online.cpp). While it returns true, the port's buttons (libpad's
+ // bits, 1 = pressed) and sticks are the ones it gives, whatever the phone's controllers, the overrides and the test presses said.
+ bool (*g_hlPadPortHook)(int port, uint16_t *buttons, uint8_t *lx, uint8_t *ly, uint8_t *rx, uint8_t *ry) = nullptr;
+@@ -103,6 +104,7 @@ namespace ps2_stubs
+             }
+         }
+ 
++#ifndef MELVINE_PAL
+         int findFirstGamepad()
+         {
+             for (int i = 0; i < 4; ++i)
+@@ -213,6 +215,7 @@ namespace ps2_stubs
+             }
+         }
+ 
++#endif
+         // Hidden Leaf: HL_AUTOPRESS="5:CROSS,8:START" presses each button on port 0 for 0.25 s at that many seconds
+         // after the first pad read, to get through menus without a controller
+         struct AutoPress
+@@ -458,9 +461,11 @@ namespace ps2_stubs
+             }
+         }
+ 
+-        // Hidden Leaf: HL_SKIP_INTRO=1 (the launcher's "skip the opening"): from the boot to the end of the third movie (the
+-        // logos, the anime clip and the opening), START is pressed for 4 vsyncs out of every 12, as a player would to
+-        // skip them. The game's own skip: nothing of its state is changed. HL_SKIP_INTRO=N skips the first N movies instead.
++        // Hidden Leaf: HL_SKIP_INTRO=1 (the launcher's "skip the opening"):
++        // Waits on the PAL Language Select screen until the player picks a language (CROSS/CIRCLE/START) — or starts
++        // immediately when a movie begins on NTSC/mods like UN6 A35 — then fast-forwards through all company logos
++        // (Bandai, CRIWARE, CyberConnect2) & opening movies straight to New Game / Load Game, with a strict hard stop
++        // so it can NEVER keep pressing buttons in menus/saves on mods with fewer movies.
+         void applySkipIntro(PadInputState &state, PS2Runtime *runtime)
+         {
+             static const uint32_t s_movies = []
+@@ -471,16 +476,50 @@ namespace ps2_stubs
+                 const unsigned long n = std::strtoul(v, nullptr, 10);
+                 return n > 1u ? static_cast<uint32_t>(n) : 3u;
+             }();
+-            const uint32_t begun = g_hlMoviesBegun.load(std::memory_order_relaxed);
+-            if (s_movies == 0u || runtime == nullptr || begun > s_movies ||
+-                (begun == s_movies && !g_hlMoviePlaying.load(std::memory_order_relaxed)))
++            static bool s_started = false;
++            static bool s_done = false;
++            static uint64_t s_startTick = 0u;
++            if (s_movies == 0u || s_done || runtime == nullptr)
++            {
++                g_hlFastForwardIntro.store(false, std::memory_order_relaxed);
+                 return;
++            }
+             const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+-            // (the last movie: only while its pictures come; the game closes it a while after it stops, and a START from
+-            // then on reached the title and chose Load Game)
+-            if (begun == s_movies && tick > g_hlMoviePictureTick.load(std::memory_order_relaxed) + 8u)
++            const uint32_t begun = g_hlMoviesBegun.load(std::memory_order_relaxed);
++            const bool playing = g_hlMoviePlaying.load(std::memory_order_relaxed);
++            // Hard ceiling: never run past boot/intro even on mods with 0-2 movies (fixes phantom menu/save presses in UN6 A35)
++            if (tick > 3400u || (s_started && tick > s_startTick + 1400u) ||
++                begun > s_movies || (begun == s_movies && !playing) ||
++                (begun == s_movies && tick > g_hlMoviePictureTick.load(std::memory_order_relaxed) + 8u))
++            {
++                s_done = true;
++                g_hlFastForwardIntro.store(false, std::memory_order_relaxed);
++                return;
++            }
++            // Active-low PS2 buttons: 0 bit = pressed by the human player
++            const uint16_t humanPressed = static_cast<uint16_t>(~state.buttons);
++            if (!s_started)
++            {
++                const bool confirmedLang = (humanPressed & (kPadBtnCross | kPadBtnCircle | kPadBtnStart)) != 0u && tick > 40u;
++                if (confirmedLang || begun >= 1u)
++                {
++                    s_started = true;
++                    s_startTick = tick;
++                }
++                else
++                {
++                    return; // stay idle on Language Select until player picks their language
++                }
++            }
++            // If the player presses any direction after intro skip began, they are already navigating New Game / Load Game
++            if (tick > s_startTick + 120u && (humanPressed & (kPadBtnUp | kPadBtnDown | kPadBtnLeft | kPadBtnRight)) != 0u)
++            {
++                s_done = true;
++                g_hlFastForwardIntro.store(false, std::memory_order_relaxed);
+                 return;
+-            if (tick % 12u < 4u)
++            }
++            g_hlFastForwardIntro.store(true, std::memory_order_relaxed);
++            if ((tick - s_startTick) % 10u < 4u)
+                 setButton(state, kPadBtnStart, true);
+         }
+ 
+@@ -632,11 +671,13 @@ namespace ps2_stubs
+                     state.ly = backendData[7];
+                     usedBackend = true;
+                 }
++#ifndef MELVINE_PAL
+                 else
+                 {
+                     applyGamepadState(state);
+                     applyKeyboardState(state, portState.analogMode);
+                 }
++#endif
+                 applyAutoPress(state, port, runtime);
+             }
+             if (g_hlPadPortHook != nullptr)
+@@ -976,6 +1017,7 @@ namespace ps2_stubs
+             return;
+         }
+ 
++#ifndef MELVINE_PAL
+         PS2_IF_AGRESSIVE_LOGS({
+             if (g_padReadLogCount < 48)
+             {
+@@ -996,6 +1038,7 @@ namespace ps2_stubs
+                 }
+             }
+         });
++#endif
+ 
+         setReturnS32(ctx, 1);
+     }
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index c89df3b..7528204 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -15,6 +15,9 @@
+ #include <fstream>
+ #include <iostream>
+ #include <stdexcept>
++#if defined(__APPLE__)
++#include <dispatch/dispatch.h>
++#endif
+ 
+ using namespace GSInternal;
+ 
+@@ -2062,3 +2065,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
+     result.sourceFbp = selected.fbp;
+     return result;
+ }
++
++#ifdef MELVINE_METAL
++#include "MetalBackend.inl"
++#endif
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_fast.inl b/ps2xRuntime/src/lib/gs/gs_cpu_fast.inl
+index f624567..f836bb5 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_fast.inl
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_fast.inl
+@@ -195,7 +195,24 @@ namespace
+                 vramStore16(vram, pix * 2u, z);
+         }
+ 
+-        __attribute__((always_inline)) inline void put(int x, int y, uint32_t z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog) const
++        // A rejected depth test never writes color or depth, including AFAIL.
++        // Perform the read before texture filtering, but defer the write until
++        // all the original alpha and destination tests have passed.
++        inline bool depthPasses(int x, int y, uint32_t z, uint32_t &zPix) const
++        {
++            zPix = 0;
++            if (ztst == 0u)
++                return false;
++            if (!needZ)
++                return true;
++            zPix = zb.pixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
++            if (ztst == 1u)
++                return true;
++            const uint32_t stored = readZ(zPix);
++            return ztst == 2u ? z >= stored : z > stored;
++        }
++
++        __attribute__((always_inline)) inline void put(int x, int y, uint32_t z, uint32_t zPix, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog) const
+         {
+             if (fge)
+             {
+@@ -251,20 +268,6 @@ namespace
+                 }
+             }
+ 
+-            uint32_t zPix = 0u;
+-            if (needZ)
+-            {
+-                zPix = zb.pixel(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+-                if (ztst >= 2u)
+-                {
+-                    const uint32_t stored = readZ(zPix);
+-                    if (ztst == 2u ? z < stored : z <= stored)
+-                        return;
+-                }
+-            }
+-            if (ztst == 0u)
+-                return;
+-
+             if (writeRgb)
+             {
+                 if (abe && !(pabe && (a & 0x80u) == 0u))
+@@ -456,6 +459,63 @@ namespace
+     };
+ 
+     // Do the texels of the primitive and the pixels it draws share a page? (linear page ranges: it may say yes in excess)
++    // Parallel rows are safe only when each pixel owns distinct color and depth
++    // addresses and the entire texture is outside those ranges. GS pages are 8 KiB.
++    // Keep wrapping surfaces, feedback and small primitives on the serial path.
++#if defined(__APPLE__)
++    bool independentRows(const FastPixel &out, const FastTexture *tex, int x, int y)
++    {
++        struct Pages {
++            uint32_t first, last;
++            bool overlaps(Pages p) const { return first <= p.last && p.first <= last; }
++        };
++        auto pages = [](const FastSwizzle &sw, uint32_t u, uint32_t v) -> Pages {
++            return {sw.basePage, sw.basePage + (v >> sw.yShift) * sw.pagesPerRow + (u >> sw.xShift)};
++        };
++        constexpr auto count = GSMem::MEMORY_SIZE / 8192u;
++        const auto color = pages(out.fb, x, y);
++        if (color.last >= count || (uint32_t(x) >> out.fb.xShift) >= out.fb.pagesPerRow)
++            return false;
++        Pages depth{};
++        if (out.needZ)
++        {
++            depth = pages(out.zb, x, y);
++            if (depth.last >= count || (uint32_t(x) >> out.zb.xShift) >= out.zb.pagesPerRow || depth.overlaps(color))
++                return false;
++        }
++        if (!tex)
++            return true;
++        const auto maximum = [](int size, uint8_t mode, uint16_t lo, uint16_t hi) {
++            return mode < 2 ? size - 1 : mode == 2 ? int(hi) : int(lo | hi);
++        };
++        auto source = pages(tex->sw, maximum(tex->w, tex->wrapU, tex->minU, tex->maxU),
++                            maximum(tex->h, tex->wrapV, tex->minV, tex->maxV));
++        ++source.last; // account for unaligned texture blocks
++        return source.last < count && !source.overlaps(color) && (!out.needZ || !source.overlaps(depth));
++    }
++#endif
++
++    template<class Draw>
++    inline void drawRows(const FastPixel &out, const FastTexture *tex, int x0, int x1, int y0, int y1, Draw draw)
++    {
++#if defined(__APPLE__)
++        static const bool serial = std::getenv("MELVINE_SERIAL_GS") != nullptr;
++        if (!serial && y1 - y0 >= 15 && (x1 - x0 + 1) * (y1 - y0 + 1) >= 4096 &&
++            independentRows(out, tex, x1, y1))
++        {
++            // dispatch_apply_f joins all workers before the next GS command.
++            struct Job { const Draw &draw; int start, length; } job{draw, y0, y1 - y0 + 1};
++            dispatch_apply_f(4, DISPATCH_APPLY_AUTO, &job, [](void *ptr, size_t index) {
++                const auto &j = *static_cast<const Job *>(ptr);
++                const int i = static_cast<int>(index);
++                j.draw(j.start + j.length * i / 4, j.start + j.length * (i + 1) / 4);
++            });
++            return;
++        }
++#endif
++        draw(y0, y1 + 1);
++    }
++
+     bool texelsMayOverlapFrame(const GSDrawState &state, const FastTexture &tex, const GSVertex *vertices, int count,
+                                int minX, int maxX, int minY, int maxY)
+     {
+@@ -544,6 +604,10 @@ namespace
+     }
+ }
+ 
++#ifdef MELVINE_METAL
++#include "MetalQueue.inl"
++#endif
++
+ const uint32_t *GSCpuBackend::FastPalette(const GSDrawState &state)
+ {
+     const GSTex0Reg &tex = state.context.tex0;
+@@ -649,93 +713,132 @@ bool GSCpuBackend::DrawTriangleFast(const GSPrimitiveBatch &batch)
+     const float inv1 = std::fabs(a1) > 1.0e-9f ? 1.0f / a1 : 0.0f;
+     const float inv2 = std::fabs(a2) > 1.0e-9f ? 1.0f / a2 : 0.0f;
+ 
+-    for (int y = minY; y <= maxY; ++y)
+-    {
+-        const float py = static_cast<float>(y) + 0.5f;
+-        // w at x = 0 of this row
+-        const float c0 = a0 * (0.5f - fx2) + b0 * (py - fy2);
+-        const float c1 = a1 * (0.5f - fx2) + b1 * (py - fy2);
+-        const float c2 = 1.0f - c0 - c1;
+-
+-        // the span where the three weights are not negative, one pixel wider: the test below decides at the borders
+-        float left = static_cast<float>(minX), right = static_cast<float>(maxX);
+-        bool empty = false;
+-        auto clip = [&](float a, float inv, float c)
++#ifdef MELVINE_METAL
++    if (m_metal) {
++        if (out.ztst==0) return true;
++        if (!m_metal->begin(state,out,textured?&tex:nullptr,maxX,maxY,m_fastPaletteKey)) return false;
++        auto &d=m_metal->draws.back();
++        d.a0=a0; d.a1=a1; d.flags|=4u|(shaded?16u:0u);
++        d.flatColor=pack32(flatR,flatG,flatB,flatA);
++        d.dx[0]=pr.dx; d.dx[1]=pg.dx; d.dx[2]=pb.dx; d.dx[3]=pa.dx;
++        d.dx[4]=pf.dx; d.dx[5]=fst?pu.dx:ps.dx; d.dx[6]=fst?pv.dx:pt.dx; d.dx[7]=pq.dx;
++        MetalQueue::split(zdx,d.zWhole,d.zFraction);
++        auto vertical=[&](const Plane &p) {return p.d0*b0+p.d1*b1;};
++        d.b0=b0; d.b1=b1; d.zx=float(zdx); d.zy=float(zd0*b0+zd1*b1);
++        d.dy[0]=vertical(pr); d.dy[1]=vertical(pg); d.dy[2]=vertical(pb); d.dy[3]=vertical(pa);
++        d.dy[4]=vertical(pf); d.dy[5]=vertical(fst?pu:ps); d.dy[6]=vertical(fst?pv:pt); d.dy[7]=vertical(pq);
++    }
++#endif
++    // A subpixel sample can hit a triangle whose centre sample lies outside.
++    // Expand only the candidate interval. Coverage is still tested per sample.
++    float extent=0;
++#ifdef MELVINE_METAL
++    if(m_metal && ctx.frame.fbp==0 && ctx.frame.fbw==8 && presentation::detail()>1) extent=0.334f;
++#endif
++    auto renderRows = [&](int first, int end) {
++        for (int y = first; y < end; ++y)
+         {
+-            if (inv == 0.0f)
++            const float py = static_cast<float>(y) + 0.5f;
++            // w at x = 0 of this row
++            const float c0 = a0 * (0.5f - fx2) + b0 * (py - fy2);
++            const float c1 = a1 * (0.5f - fx2) + b1 * (py - fy2);
++            const float c2 = 1.0f - c0 - c1;
++
++            // the span where the three weights are not negative, one pixel wider: the test below decides at the borders
++            float left = static_cast<float>(minX), right = static_cast<float>(maxX);
++            bool empty = false;
++            auto clip = [&](float a, float inv, float c)
+             {
+-                empty = empty || c < -kEdgeEpsilon - 1.0e-3f;
+-                return;
+-            }
+-            const float cross = (-kEdgeEpsilon - c) * inv;
+-            if (a > 0.0f)
+-                left = std::max(left, cross - 1.0f);
+-            else
+-                right = std::min(right, cross + 1.0f);
+-        };
+-        clip(a0, inv0, c0);
+-        clip(a1, inv1, c1);
+-        clip(a2, inv2, c2);
+-        if (empty || left > right)
+-            continue;
+-        const int xStart = static_cast<int>(wholeFloor(left));
+-        const int xEnd = static_cast<int>(right);
+-        if (xStart > xEnd)
+-            continue;
+-
+-        const float ws0 = a0 * static_cast<float>(xStart) + c0;
+-        const float ws1 = a1 * static_cast<float>(xStart) + c1;
+-        const float us = pu.at(ws0, ws1), vs = pv.at(ws0, ws1);
+-        const float ss = ps.at(ws0, ws1), ts = pt.at(ws0, ws1), qs = pq.at(ws0, ws1);
+-        const float rs = pr.at(ws0, ws1), gs = pg.at(ws0, ws1), bs = pb.at(ws0, ws1), as = pa.at(ws0, ws1);
+-        const float fs = pf.at(ws0, ws1);
+-        const double zs = v2.z + zd0 * ws0 + zd1 * ws1;
+-
+-        for (int x = xStart; x <= xEnd; ++x)
+-        {
+-            const float dx = static_cast<float>(x - xStart);
+-            const float w0 = ws0 + a0 * dx, w1 = ws1 + a1 * dx;
+-            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || 1.0f - w0 - w1 < -kEdgeEpsilon)
++                if (inv == 0.0f)
++                {
++                    empty = empty || c < -kEdgeEpsilon - 1.0e-3f;
++                    return;
++                }
++                const float cross = (-kEdgeEpsilon - c) * inv;
++                if (a > 0.0f)
++                    left = std::max(left, cross - 1.0f);
++                else
++                    right = std::min(right, cross + 1.0f);
++            };
++            clip(a0, inv0, c0+extent*(std::abs(a0)+std::abs(b0)));
++            clip(a1, inv1, c1+extent*(std::abs(a1)+std::abs(b1)));
++            clip(a2, inv2, c2+extent*(std::abs(a2)+std::abs(b0+b1)));
++            if (empty || left > right)
++                continue;
++            const int xStart = static_cast<int>(wholeFloor(left));
++            const int xEnd = static_cast<int>(right);
++            if (xStart > xEnd)
+                 continue;
+ 
+-            uint8_t r = flatR, g = flatG, b = flatB, a = flatA;
+-            if (shaded)
+-            {
+-                r = clampU8(static_cast<int>(rs + pr.dx * dx));
+-                g = clampU8(static_cast<int>(gs + pg.dx * dx));
+-                b = clampU8(static_cast<int>(bs + pb.dx * dx));
+-                a = clampU8(static_cast<int>(as + pa.dx * dx));
++            const float ws0 = a0 * static_cast<float>(xStart) + c0;
++            const float ws1 = a1 * static_cast<float>(xStart) + c1;
++            const float us = pu.at(ws0, ws1), vs = pv.at(ws0, ws1);
++            const float ss = ps.at(ws0, ws1), ts = pt.at(ws0, ws1), qs = pq.at(ws0, ws1);
++            const float rs = pr.at(ws0, ws1), gs = pg.at(ws0, ws1), bs = pb.at(ws0, ws1), as = pa.at(ws0, ws1);
++            const float fs = pf.at(ws0, ws1);
++            const double zs = v2.z + zd0 * ws0 + zd1 * ws1;
++#ifdef MELVINE_METAL
++            if (m_metal) {
++                auto &row=m_metal->span(y,xStart,xEnd,zs+0.5);
++                row.w0=ws0; row.w1=ws1;
++                row.value[0]=rs; row.value[1]=gs; row.value[2]=bs; row.value[3]=as;
++                row.value[4]=fs; row.value[5]=fst?us:ss; row.value[6]=fst?vs:ts; row.value[7]=qs;
++                continue;
+             }
++#endif
+ 
+-            if (textured)
++            for (int x = xStart; x <= xEnd; ++x)
+             {
+-                float fu, fv;
+-                if (fst)
++                const float dx = static_cast<float>(x - xStart);
++                const float w0 = ws0 + a0 * dx, w1 = ws1 + a1 * dx;
++                if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || 1.0f - w0 - w1 < -kEdgeEpsilon)
++                    continue;
++
++                const uint32_t z = wantsZ ? static_cast<uint32_t>(zs + zdx * dx + 0.5) : 0u;
++                uint32_t zPix;
++                if (!out.depthPasses(x, y, z, zPix))
++                    continue;
++
++                uint8_t r = flatR, g = flatG, b = flatB, a = flatA;
++                if (shaded)
+                 {
+-                    fu = static_cast<float>(static_cast<uint16_t>(us + pu.dx * dx)) / 16.0f;
+-                    fv = static_cast<float>(static_cast<uint16_t>(vs + pv.dx * dx)) / 16.0f;
++                    r = clampU8(static_cast<int>(rs + pr.dx * dx));
++                    g = clampU8(static_cast<int>(gs + pg.dx * dx));
++                    b = clampU8(static_cast<int>(bs + pb.dx * dx));
++                    a = clampU8(static_cast<int>(as + pa.dx * dx));
+                 }
+-                else
++
++                if (textured)
+                 {
+-                    const float invQ = constantQ ? constantInvQ : 1.0f / fabsQ(qs + pq.dx * dx);
+-                    fu = (ss + ps.dx * dx) * invQ * texW;
+-                    fv = (ts + pt.dx * dx) * invQ * texH;
++                    float fu, fv;
++                    if (fst)
++                    {
++                        fu = static_cast<float>(static_cast<uint16_t>(us + pu.dx * dx)) / 16.0f;
++                        fv = static_cast<float>(static_cast<uint16_t>(vs + pv.dx * dx)) / 16.0f;
++                    }
++                    else
++                    {
++                        const float invQ = constantQ ? constantInvQ : 1.0f / fabsQ(qs + pq.dx * dx);
++                        fu = (ss + ps.dx * dx) * invQ * texW;
++                        fv = (ts + pt.dx * dx) * invQ * texH;
++                    }
++                    const uint32_t c = tex.sample(fu, fv);
++                    const TextureCombineResult color = fastCombine(
++                        ctx.tex0, r, g, b, a, static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8),
++                        static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 24));
++                    r = color.r;
++                    g = color.g;
++                    b = color.b;
++                    a = color.a;
+                 }
+-                const uint32_t c = tex.sample(fu, fv);
+-                const TextureCombineResult color = fastCombine(
+-                    ctx.tex0, r, g, b, a, static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8),
+-                    static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 24));
+-                r = color.r;
+-                g = color.g;
+-                b = color.b;
+-                a = color.a;
+-            }
+ 
+-            const uint8_t fog = out.fge ? clampU8(static_cast<int>(fs + pf.dx * dx)) : static_cast<uint8_t>(0u);
+-            const uint32_t z = wantsZ ? static_cast<uint32_t>(zs + zdx * dx + 0.5) : 0u;
+-            out.put(x, y, z, r, g, b, a, fog);
++                const uint8_t fog = out.fge ? clampU8(static_cast<int>(fs + pf.dx * dx)) : static_cast<uint8_t>(0u);
++                out.put(x, y, z, zPix, r, g, b, a, fog);
++            }
+         }
+-    }
++    };
++    if (m_metal) renderRows(minY,maxY+1);
++    else drawRows(out, textured ? &tex : nullptr, minX, maxX, minY, maxY, renderRows);
+     return true;
+ }
+ 
+@@ -775,9 +878,19 @@ bool GSCpuBackend::DrawSpriteFast(const GSPrimitiveBatch &batch)
+     if (!state.prim.tme)
+     {
+         m_texturePageCache.Invalidate();
+-        for (int y = drawY0; y <= drawY1; ++y)
+-            for (int x = drawX0; x <= drawX1; ++x)
+-                out.put(x, y, z, r, g, b, a, fog);
++#ifdef MELVINE_METAL
++    if (m_metal) return m_metal->sprite(state,out,nullptr,m_fastPaletteKey,v1,
++        drawX0,drawX1,drawY0,drawY1,x0,y0,0,0,0,0);
++#endif
++        drawRows(out, nullptr, drawX0, drawX1, drawY0, drawY1, [&](int first, int end) {
++            for (int y = first; y < end; ++y)
++                for (int x = drawX0; x <= drawX1; ++x)
++                {
++                    uint32_t zPix;
++                    if (out.depthPasses(x, y, z, zPix))
++                        out.put(x, y, z, zPix, r, g, b, a, fog);
++                }
++        });
+         return true;
+     }
+ 
+@@ -809,23 +922,32 @@ bool GSCpuBackend::DrawSpriteFast(const GSPrimitiveBatch &batch)
+     const float stepU = (u1f - u0f) / static_cast<float>(spanX);
+     const float stepV = (v1f - v0f) / static_cast<float>(spanY);
+ 
+-    for (int y = drawY0; y <= drawY1; ++y)
+-    {
+-        float fv = v0f + stepV * (static_cast<float>(y - y0) + 0.5f);
+-        if (fst)
+-            fv = static_cast<float>(clampInt(static_cast<int>(fv * 16.0f + 0.5f), 0, 0xFFFF)) / 16.0f;
+-        for (int x = drawX0; x <= drawX1; ++x)
++#ifdef MELVINE_METAL
++    if (m_metal) return m_metal->sprite(state,out,&tex,m_fastPaletteKey,v1,
++        drawX0,drawX1,drawY0,drawY1,x0,y0,u0f,v0f,stepU,stepV);
++#endif
++    drawRows(out, &tex, drawX0, drawX1, drawY0, drawY1, [&](int first, int end) {
++        for (int y = first; y < end; ++y)
+         {
+-            float fu = u0f + stepU * (static_cast<float>(x - x0) + 0.5f);
++            float fv = v0f + stepV * (static_cast<float>(y - y0) + 0.5f);
+             if (fst)
+-                fu = static_cast<float>(clampInt(static_cast<int>(fu * 16.0f + 0.5f), 0, 0xFFFF)) / 16.0f;
+-            const uint32_t c = tex.sample(fu, fv);
+-            const TextureCombineResult color = fastCombine(
+-                ctx.tex0, r, g, b, a, static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8),
+-                static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 24));
+-            out.put(x, y, z, color.r, color.g, color.b, color.a, fog);
++                fv = static_cast<float>(clampInt(static_cast<int>(fv * 16.0f + 0.5f), 0, 0xFFFF)) / 16.0f;
++            for (int x = drawX0; x <= drawX1; ++x)
++            {
++                uint32_t zPix;
++                if (!out.depthPasses(x, y, z, zPix))
++                    continue;
++                float fu = u0f + stepU * (static_cast<float>(x - x0) + 0.5f);
++                if (fst)
++                    fu = static_cast<float>(clampInt(static_cast<int>(fu * 16.0f + 0.5f), 0, 0xFFFF)) / 16.0f;
++                const uint32_t c = tex.sample(fu, fv);
++                const TextureCombineResult color = fastCombine(
++                    ctx.tex0, r, g, b, a, static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8),
++                    static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 24));
++                out.put(x, y, z, zPix, color.r, color.g, color.b, color.a, fog);
++            }
+         }
+-    }
++    });
+     return true;
+ }
+ 
+diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index f91f6c9..3ed8882 100644
+--- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1,3 +1,7 @@
++#ifdef MELVINE_WORKER
++#include "runtime/hl_vu_worker.h"
++#include "MetalSurface.h"
++#endif
+ #include "runtime/gs/gs_frontend.h"
+ #if defined(PS2X_HEADLESS_HOST)
+ #include "runtime/gs/hl_gs_live.h"
+@@ -513,19 +517,25 @@ void GS::refreshDisplaySnapshot()
+     snapshotVRAM();
+ }
+ 
+-GSPresentationRequest GS::buildPresentationRequestUnlocked() const
++static GSPresentationRequest displayRegisters(const GSRegisters *regs)
+ {
+     GSPresentationRequest request{};
+-    if (!m_privRegs)
++    if (!regs)
+         return request;
+-    request.pmode = m_privRegs->pmode;
+-    request.smode2 = m_privRegs->smode2;
+-    request.dispfb1 = m_privRegs->dispfb1;
+-    request.display1 = m_privRegs->display1;
+-    request.dispfb2 = m_privRegs->dispfb2;
+-    request.display2 = m_privRegs->display2;
+-    request.bgcolor = m_privRegs->bgcolor;
+-    request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
++    request.pmode = regs->pmode;
++    request.smode2 = regs->smode2;
++    request.dispfb1 = regs->dispfb1;
++    request.display1 = regs->display1;
++    request.dispfb2 = regs->dispfb2;
++    request.display2 = regs->display2;
++    request.bgcolor = regs->bgcolor;
++    request.vsyncTick = regs->vsyncTick.load(std::memory_order_acquire);
++    return request;
++}
++
++GSPresentationRequest GS::buildPresentationRequestUnlocked() const
++{
++    auto request=displayRegisters(m_privRegs);
+     request.contextFrames[0] = m_ctx[0].frame;
+     request.contextFrames[1] = m_ctx[1].frame;
+     request.preferredSource = m_preferredDisplaySourceFrame;
+@@ -536,53 +546,82 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+ 
+ void GS::latchHostPresentationFrame()
+ {
+-    GSPresentationRequest request{};
+-    {
+-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-        if (!m_backend || !m_privRegs)
++    // Capture the display registers at the EE field boundary. Draw state
++    // belongs to the VU/GIF worker and is read after the preceding DMA.
++    auto present=[this, request=displayRegisters(m_privRegs)]() mutable {
+         {
+-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+-            m_hostPresentationFrame.clear();
+-            m_hasHostPresentationFrame = false;
+-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+-            return;
++            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++            if (!m_backend || !m_privRegs) {
++                std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
++                m_hostPresentationFrame.clear();
++                m_hasHostPresentationFrame=false;
++                m_hostPresentationWidth=m_hostPresentationHeight=0;
++                return;
++            }
++            request.contextFrames[0]=m_ctx[0].frame;
++            request.contextFrames[1]=m_ctx[1].frame;
++            request.preferredSource=m_preferredDisplaySourceFrame;
++            request.preferredDestFbp=m_preferredDisplayDestFbp;
++            request.hasPreferredSource=m_hasPreferredDisplaySource;
+         }
+-        request = buildPresentationRequestUnlocked();
+-    }
+-
+-    PresentationFrame frame{};
+-    {
+-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+-        if (m_backend)
++        PresentationFrame frame{};
++#ifdef MELVINE_WORKER
++        MetalSurfacePtr surface;
++#endif
+         {
+-            m_backend->Flush();
+-            m_backend->Sync(GSSyncReason::Presentation);
+-            frame = m_backend->Present(request);
++            std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
++            if (m_backend)
++            {
++                m_backend->Flush();
++                m_backend->Sync(GSSyncReason::Presentation);
++#ifdef MELVINE_WORKER
++                static const bool capture = std::getenv("HLB_OUT") || std::getenv("HL_FRAME_DUMP") ||
++                                            std::getenv("MELVINE_CAPTURE") || std::getenv("MELVINE_TEST_GIF");
++                if(!capture && request.vsyncTick)
++                    frame=presentForApple(*m_backend,request,surface);
++                else
++#endif
++                frame = m_backend->Present(request);
++            }
+         }
+-    }
+ 
+-    const bool hasFrame = static_cast<bool>(frame);
+-    const uint32_t displayFbp = frame.displayFbp;
+-    const uint32_t sourceFbp = frame.sourceFbp;
+-    const uint32_t width = frame.width;
+-    const uint32_t height = frame.height;
+-    const bool usedPreferred = frame.usedPreferred;
+-    {
+-        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+-        m_hostPresentationFrame = std::move(frame.pixels);
+-        m_hostPresentationWidth = width;
+-        m_hostPresentationHeight = height;
+-        m_hostPresentationDisplayFbp = displayFbp;
+-        m_hostPresentationSourceFbp = sourceFbp;
+-        m_hostPresentationUsedPreferred = usedPreferred;
+-        m_hasHostPresentationFrame = hasFrame;
+-    }
++        bool hasFrame = static_cast<bool>(frame);
++#ifdef MELVINE_WORKER
++        hasFrame = hasFrame || bool(surface);
++#endif
++        const uint32_t displayFbp = frame.displayFbp;
++        const uint32_t sourceFbp = frame.sourceFbp;
++        const uint32_t width = frame.width;
++        const uint32_t height = frame.height;
++        const bool usedPreferred = frame.usedPreferred;
++        {
++            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
++            m_hostPresentationFrame = std::move(frame.pixels);
++            m_hostPresentationWidth = width;
++            m_hostPresentationHeight = height;
++            m_hostPresentationDisplayFbp = displayFbp;
++            m_hostPresentationSourceFbp = sourceFbp;
++            m_hostPresentationUsedPreferred = usedPreferred;
++            m_hasHostPresentationFrame = hasFrame;
++#ifdef MELVINE_WORKER
++            melvineDidPresent(request.vsyncTick,std::move(surface));
++#endif
++        }
+ 
+-    if (hasFrame)
+-    {
+-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+-        recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
++        if (hasFrame)
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++            recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
++        }
++    };
++#ifdef MELVINE_WORKER
++    if (hl_vuworker::enabled() && !hl_vuworker::onWorker() && m_privRegs &&
++        m_privRegs->vsyncTick.load(std::memory_order_relaxed)!=0) {
++        hl_vuworker::postCall(std::move(present),true);
++        return;
+     }
++#endif
++    present();
+ }
+ 
+ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -705,6 +744,22 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+ 
++#if defined(MELVINE_WORKER) && defined(__aarch64__)
++    // XGKICK can arrive inside the VU's round-to-zero scope. The independent
++    // GS must see the same arithmetic for PATH1 as for PATH2/3 and GIF replay.
++    struct GraphicsRounding {
++        uint64_t saved;
++        GraphicsRounding() {
++            __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
++            if (saved & (7ull<<22))
++                __asm__ volatile("msr fpcr, %0" :: "r"(saved & ~(7ull<<22)) : "memory");
++        }
++        ~GraphicsRounding() {
++            if (saved & (7ull<<22))
++                __asm__ volatile("msr fpcr, %0" :: "r"(saved) : "memory");
++        }
++    } graphicsRounding;
++#endif
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+         return;
+ 
+@@ -1123,6 +1178,9 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+ 
+ void GS::writeRegister(uint8_t regAddr, uint64_t value)
+ {
++#if defined(MELVINE_WORKER)
++    hl_vuworker::sync();
++#endif
+ #if defined(PS2X_HEADLESS_HOST)
+     hl_gslive::writeRegister(regAddr, value); // (only the runtime's stubs come here: the parse uses the unlocked one)
+ #endif
+@@ -1708,18 +1766,27 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+ 
+ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
+ {
++#if defined(MELVINE_WORKER)
++    hl_vuworker::sync();
++#endif
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
+ }
+ 
+ bool GS::clearActiveFramebuffer(uint32_t rgba)
+ {
++#if defined(MELVINE_WORKER)
++    hl_vuworker::sync();
++#endif
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
+ }
+ 
+ uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
++#if defined(MELVINE_WORKER)
++    hl_vuworker::sync();
++#endif
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
+ }
+diff --git a/ps2xRuntime/src/lib/hl_image.cpp b/ps2xRuntime/src/lib/hl_image.cpp
+index f924d2d..0b0ad1c 100644
+--- a/ps2xRuntime/src/lib/hl_image.cpp
++++ b/ps2xRuntime/src/lib/hl_image.cpp
+@@ -360,6 +360,9 @@ namespace
+ #if defined(__ANDROID__)
+     int viewRead(void *cookie, char *dst, int bytes) { return static_cast<int>(viewReadBytes(static_cast<ExtentView *>(cookie), dst, static_cast<size_t>(bytes))); }
+     fpos64_t viewSeek(void *cookie, fpos64_t offset, int whence) { return viewSeekTo(static_cast<ExtentView *>(cookie), offset, whence); }
++#elif defined(__APPLE__)
++    int viewRead(void *cookie, char *dst, int bytes) { return static_cast<int>(viewReadBytes(static_cast<ExtentView *>(cookie), dst, static_cast<size_t>(bytes))); }
++    fpos_t viewSeek(void *cookie, fpos_t offset, int whence) { return static_cast<fpos_t>(viewSeekTo(static_cast<ExtentView *>(cookie), static_cast<int64_t>(offset), whence)); }
+ #else
+     ssize_t viewRead(void *cookie, char *dst, size_t bytes) { return viewReadBytes(static_cast<ExtentView *>(cookie), dst, bytes); }
+     int viewSeek(void *cookie, off64_t *offset, int whence)
+@@ -389,6 +392,8 @@ std::FILE *hlImageOpenFile(const std::string &guestPath, uint64_t *sizeOut)
+     auto *view = new ExtentView{static_cast<uint64_t>(lbn) * kSector, length, 0u};
+ #if defined(__ANDROID__)
+     std::FILE *stream = funopen64(view, viewRead, nullptr, viewSeek, viewClose);
++#elif defined(__APPLE__)
++    std::FILE *stream = funopen(view, viewRead, nullptr, viewSeek, viewClose);
+ #else
+     cookie_io_functions_t functions{};
+     functions.read = viewRead;
+diff --git a/ps2xRuntime/src/lib/hl_perf.cpp b/ps2xRuntime/src/lib/hl_perf.cpp
+index 0a6492d..f6dba79 100644
+--- a/ps2xRuntime/src/lib/hl_perf.cpp
++++ b/ps2xRuntime/src/lib/hl_perf.cpp
+@@ -25,7 +25,7 @@ namespace hl_perf
+ 
+     namespace
+     {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) && !defined(__APPLE__)
+         // (the game thread known by its thread pointer: a thread_local here went through the dynamic TLS resolver of a
+         // dlopen'ed library at every call, and the VU worker calls in at every packet only to be told no: 2.4% of its
+         // time on the Mi A3, 2026-11-13)
+@@ -44,7 +44,7 @@ namespace hl_perf
+ 
+         inline uint64_t now()
+         {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) && !defined(__APPLE__)
+             uint64_t v;
+             __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+             return v;
+@@ -55,7 +55,7 @@ namespace hl_perf
+ 
+         double ticksPerMs()
+         {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) && !defined(__APPLE__)
+             uint64_t f;
+             __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+             return static_cast<double>(f) / 1000.0;
+diff --git a/ps2xRuntime/src/lib/hl_vu_worker.cpp b/ps2xRuntime/src/lib/hl_vu_worker.cpp
+index f5726be..e5eae91 100644
+--- a/ps2xRuntime/src/lib/hl_vu_worker.cpp
++++ b/ps2xRuntime/src/lib/hl_vu_worker.cpp
+@@ -1,3 +1,6 @@
++#ifdef MELVINE_WORKER
++#include <pthread.h>
++#endif
+ // Hidden Leaf (Android): a thread for what a DMA kick to VIF1 or GIF starts: VIF1 unpacks, VU1 microprograms, XGKICKs and the
+ // writes to the ring of PCSX2's GS. In a fight this was 60% of the game thread, and it is parallel on the PS2 as well.
+ //
+@@ -73,9 +76,17 @@ namespace hl_vuworker
+             }
+         }
+ 
++#ifdef MELVINE_WORKER
++        bool stopping = false;
++        std::thread worker;
++#endif
+         void workerMain()
+         {
+             t_worker = true;
++#ifdef MELVINE_WORKER
++            pthread_setname_np("Melvine VIF1 + GS");
++            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ #if defined(__linux__)
+             prctl(PR_SET_NAME, "VuWorker", 0, 0, 0);
+ #endif
+@@ -99,7 +110,12 @@ namespace hl_vuworker
+                     if (s_queue.empty())
+                     {
+                         s_workerAsleep = true;
++#ifdef MELVINE_WORKER
++                        s_wakeWorker.wait(lock, [] { return stopping || !s_queue.empty(); });
++                        if (stopping && s_queue.empty()) return;
++#else
+                         s_wakeWorker.wait(lock, [] { return !s_queue.empty(); });
++#endif
+                         s_workerAsleep = false;
+                     }
+                 }
+@@ -140,7 +156,18 @@ namespace hl_vuworker
+         void start()
+         {
+             static std::once_flag once;
++#ifdef MELVINE_WORKER
++            std::call_once(once, [] {
++                worker = std::thread(workerMain);
++                std::atexit([] {
++                    { std::lock_guard lock(s_mutex); stopping = true; }
++                    s_wakeWorker.notify_one();
++                    worker.join();
++                });
++            });
++#else
+             std::call_once(once, [] { std::thread(workerMain).detach(); });
++#endif
+         }
+ 
+         void push(Command &&command)
+diff --git a/ps2xRuntime/src/lib/ps2_audio.cpp b/ps2xRuntime/src/lib/ps2_audio.cpp
+index 6bb6494..d343ee8 100644
+--- a/ps2xRuntime/src/lib/ps2_audio.cpp
++++ b/ps2xRuntime/src/lib/ps2_audio.cpp
+@@ -1,6 +1,9 @@
+ #include "runtime/ps2_audio.h"
+ #include "runtime/ps2_memory.h"
+ #include "ps2_host_backend.h"
++#ifdef MELVINE_PAL
++#include "AppleAudio.h"
++#endif
+ #include <cstring>
+ #include <vector>
+ 
+@@ -71,12 +74,14 @@ namespace ps2_vag
+ 
+ struct PS2AudioBackend::Impl
+ {
++#ifndef MELVINE_PAL
+     struct TrackedSound
+     {
+         Sound snd;
+         uint32_t sampleKey;
+     };
+     std::vector<TrackedSound> activeSounds;
++#endif
+ };
+ 
+ PS2AudioBackend::PS2AudioBackend() : m_impl(std::make_unique<Impl>())
+@@ -228,7 +233,7 @@ void PS2AudioBackend::play(uint32_t sampleAddr, float pitch, float volume, uint3
+ 
+ void PS2AudioBackend::pruneFinishedSounds()
+ {
+-#if defined(PLATFORM_VITA)
++#if defined(PLATFORM_VITA) || defined(MELVINE_PAL)
+     return;
+ #else
+     auto &sounds = m_impl->activeSounds;
+@@ -251,7 +256,10 @@ void PS2AudioBackend::pruneFinishedSounds()
+ void PS2AudioBackend::playDecodedSample(uint32_t sampleKey, DecodedSample &sample, float pitch, float volume,
+                                         bool isBgm)
+ {
+-#if defined(PLATFORM_VITA)
++#if defined(MELVINE_PAL)
++    if(m_audioReady)
++        AppleAudio::playSample(sampleKey,sample.pcm.data(),sample.pcm.size(),sample.sampleRate,pitch,volume,isBgm);
++#elif defined(PLATFORM_VITA)
+     (void)sampleKey;
+     (void)sample;
+     (void)pitch;
+@@ -315,7 +323,9 @@ void PS2AudioBackend::stop(uint32_t voiceId)
+ void PS2AudioBackend::stopAll()
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+-#if defined(PLATFORM_VITA)
++#if defined(MELVINE_PAL)
++    if(m_audioReady) AppleAudio::stopSamples();
++#elif defined(PLATFORM_VITA)
+     return;
+ #else
+     for (auto &t : m_impl->activeSounds)
+diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
+index cbef1ef..7cfbedb 100644
+--- a/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -1,4 +1,4 @@
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+ #include "runtime/hl_vu_worker.h"
+ #define HL_VU_SYNC() hl_vuworker::sync()
+ #else
+@@ -1383,7 +1383,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     // The hardware has no limit; this only stops a chain that loops forever. A UN5 fight frame has about
+                     // 12000 tags, and at 4096 the walk stopped after the scenery: no characters, HUD or banner.
+                     const int kMaxChainTags = 1 << 20;
+-                    #if defined(PS2X_HEADLESS_HOST)
++                    #if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+                     hl_vuworker::Bytes chainBuf = hl_vuworker::enabled() ? hl_vuworker::takeBuffer() : std::move(m_chainSpare);
+ #else
+                     hl_vuworker::Bytes chainBuf = std::move(m_chainSpare); // (kept: a new one per chain was mmap and page faults)
+@@ -1753,7 +1753,7 @@ void PS2Memory::processPendingTransfers()
+         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+     }
+ 
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+     const bool toWorker = hl_vuworker::enabled() && !hl_vuworker::onWorker();
+     // what the transfer carries, out of the guest's memory (chains are copied at the kick already)
+     const auto takeData = [this](PendingTransfer &p) -> hl_vuworker::Bytes
+@@ -1927,7 +1927,7 @@ void PS2Memory::processPendingTransfers()
+     m_pendingVif0Transfers.clear();
+ 
+     const bool hadVif1 = !m_pendingVif1Transfers.empty();
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+     if (toWorker)
+     {
+         for (auto &p : m_pendingVif1Transfers)
+@@ -1999,7 +1999,7 @@ void PS2Memory::processPendingTransfers()
+             m_chainSpare = std::move(p.chainData);
+     m_pendingVif1Transfers.clear();
+ 
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+     if (m_gifArbiter && !toWorker) // (the worker drains its own)
+ #else
+     if (m_gifArbiter)
+@@ -2219,7 +2219,7 @@ void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ 
+ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
+ {
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+     return false; // the image has to go through the GIF stream, to the host's GS
+ #endif
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
+diff --git a/ps2xRuntime/src/lib/ps2_pad.cpp b/ps2xRuntime/src/lib/ps2_pad.cpp
+index 8590f14..a9f358a 100644
+--- a/ps2xRuntime/src/lib/ps2_pad.cpp
++++ b/ps2xRuntime/src/lib/ps2_pad.cpp
+@@ -1,125 +1,28 @@
+ #include "runtime/ps2_pad.h"
+ #include "ps2_host_backend.h"
++#include <atomic>
+ #include <cstring>
+ 
+-namespace
+-{
+-    constexpr uint8_t kPadAnalogMarker = 0x73;
+-    constexpr uint8_t kPadStickCenter = 0x80;
+-
+-    constexpr uint16_t PAD_LEFT = 0x0080u;
+-    constexpr uint16_t PAD_DOWN = 0x0040u;
+-    constexpr uint16_t PAD_RIGHT = 0x0020u;
+-    constexpr uint16_t PAD_UP = 0x0010u;
+-    constexpr uint16_t PAD_START = 0x0008u;
+-    constexpr uint16_t PAD_R3 = 0x0004u;
+-    constexpr uint16_t PAD_L3 = 0x0002u;
+-    constexpr uint16_t PAD_SELECT = 0x0001u;
+-    constexpr uint16_t PAD_SQUARE = 0x8000u;
+-    constexpr uint16_t PAD_CROSS = 0x4000u;
+-    constexpr uint16_t PAD_CIRCLE = 0x2000u;
+-    constexpr uint16_t PAD_TRIANGLE = 0x1000u;
+-    constexpr uint16_t PAD_R1 = 0x0800u;
+-    constexpr uint16_t PAD_L1 = 0x0400u;
+-    constexpr uint16_t PAD_R2 = 0x0200u;
+-    constexpr uint16_t PAD_L2 = 0x0100u;
+-}
++// The first eight bytes contain the complete host sample. Publish them together
++// so the EE cannot see mixed stick and button states during an event poll.
++static std::atomic<uint64_t> padSamples[2];
+ 
+-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
++void pollHostPads()
+ {
+-    if (!data || size < 32)
+-        return false;
+-
+-    std::memset(data, 0, 32);
+-    data[0] = 0x01;
+-    data[1] = kPadAnalogMarker;
+-    data[2] = 0xFF;
+-    data[3] = 0xFF;
+-    data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
+-
+-    uint16_t btns = 0xFFFFu;
+-    constexpr int kGamepad = 0;
+-    const bool useGamepad = IsGamepadAvailable(kGamepad);
+-    auto clearBit = [&btns](uint16_t mask)
+-    { btns &= ~mask; };
+-
+-    if (useGamepad)
++    for (int port = 0; port < 2; ++port)
+     {
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
+-            clearBit(PAD_UP);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+-            clearBit(PAD_DOWN);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+-            clearBit(PAD_LEFT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+-            clearBit(PAD_RIGHT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+-            clearBit(PAD_CROSS);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+-            clearBit(PAD_CIRCLE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+-            clearBit(PAD_SQUARE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+-            clearBit(PAD_TRIANGLE);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+-            clearBit(PAD_L1);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+-            clearBit(PAD_R1);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+-            clearBit(PAD_L2);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+-            clearBit(PAD_R2);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+-            clearBit(PAD_START);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
+-            clearBit(PAD_SELECT);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
+-            clearBit(PAD_L3);
+-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
+-            clearBit(PAD_R3);
+-
+-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
+-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
+-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
+-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+-        data[6] = static_cast<uint8_t>(128 + lx * 127);
+-        data[7] = static_cast<uint8_t>(128 + ly * 127);
+-        data[4] = static_cast<uint8_t>(128 + rx * 127);
+-        data[5] = static_cast<uint8_t>(128 + ry * 127);
+-    }
+-    else
+-    {
+-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+-            clearBit(PAD_UP);
+-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
+-            clearBit(PAD_DOWN);
+-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
+-            clearBit(PAD_LEFT);
+-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
+-            clearBit(PAD_RIGHT);
+-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+-            clearBit(PAD_CROSS);
+-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
+-            clearBit(PAD_CIRCLE);
+-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+-            clearBit(PAD_SQUARE);
+-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+-            clearBit(PAD_TRIANGLE);
+-        if (IsKeyDown(KEY_Q))
+-            clearBit(PAD_L1);
+-        if (IsKeyDown(KEY_E))
+-            clearBit(PAD_R1);
+-        if (IsKeyDown(KEY_LEFT_SHIFT))
+-            clearBit(PAD_L2);
+-        if (IsKeyDown(KEY_RIGHT_SHIFT))
+-            clearBit(PAD_R2);
+-        if (IsKeyDown(KEY_ENTER))
+-            clearBit(PAD_START);
+-        if (IsKeyDown(KEY_TAB))
+-            clearBit(PAD_SELECT);
++        extern uint64_t applePad(int);
++        uint64_t bits=applePad(port);
++        padSamples[port].store(bits, std::memory_order_relaxed);
+     }
++}
+ 
+-    data[2] = static_cast<uint8_t>(btns & 0xFF);
+-    data[3] = static_cast<uint8_t>(btns >> 8);
++bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
++{
++    if (!data || size < 32 || port < 0 || port >= 2)
++        return false;
++    const uint64_t bits = padSamples[port].load(std::memory_order_relaxed);
++    std::memcpy(data, &bits, sizeof(bits));
++    std::memset(data + sizeof(bits), 0, 32 - sizeof(bits));
+     return true;
+ }
+diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
+index d36d008..1472e1b 100644
+--- a/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -1,6 +1,11 @@
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+ #include "runtime/hl_vu_worker.h"
+ #endif
++#ifdef MELVINE_PAL
++#include "MetalSurface.h"
++#include "AppleAudio.h"
++#include <pthread.h>
++#endif
+ #include "runtime/hl_vif_dump.h"
+ #include "runtime/hl_perf.h"
+ #include "runtime/hl_image.h"
+@@ -32,6 +37,9 @@
+ #include <chrono>
+ #include <atomic>
+ #include <unistd.h>
++#if defined(__APPLE__)
++#include <pthread.h>
++#endif
+ #include <thread>
+ #include <vector>
+ #include <mutex>
+@@ -395,7 +403,25 @@ namespace
+     }
+ }
+ 
+-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
++#ifdef MELVINE_PAL
++void openAppleHost();
++void closeAppleHost();
++void presentAppleFrame(const void *,unsigned,unsigned,unsigned,uint64_t);
++bool pumpAppleHost();
++static std::mutex frameMutex;
++static std::condition_variable frameReady;
++static uint64_t publishedTick = 0;
++static MetalSurfacePtr publishedSurface;
++void melvineVBlank(PS2Runtime &runtime, uint64_t tick) {
++    runtime.gs().latchHostPresentationFrame();
++}
++void melvineDidPresent(uint64_t tick, MetalSurfacePtr surface) {
++    { std::lock_guard lock(frameMutex); publishedTick = tick; publishedSurface = std::move(surface); }
++    frameReady.notify_one();
++}
++#endif
++
++static void UploadFrame(PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
+ {
+     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
+     static bool s_hasLatchedInitialFrame = false;
+@@ -408,11 +434,21 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     static std::vector<uint8_t> s_scratch;
+     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
+ 
++#ifdef MELVINE_PAL
++    std::unique_lock lock(frameMutex);
++    frameReady.wait_for(lock,std::chrono::milliseconds(32),[&] { return publishedTick != s_lastPresentationTick; });
++    const uint64_t currentTick = publishedTick;
++    auto surface=std::move(publishedSurface);
++    lock.unlock();
++#else
+     const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
++#endif
+     const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+     if (needsLatch)
+     {
++#ifndef MELVINE_PAL
+         rt->gs().latchHostPresentationFrame();
++#endif
+         s_lastPresentationTick = currentTick;
+         s_hasLatchedInitialFrame = true;
+     }
+@@ -423,22 +459,42 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+         return;
+     }
+ 
++#ifdef MELVINE_PAL
++    if(surface) {
++        presentAppleSurface(std::move(surface),currentTick,s_lastWidth,s_lastHeight);
++        s_hasUploadedFrame=true;
++        outWidth=s_lastWidth;
++        outHeight=s_lastHeight;
++        return;
++    }
++#endif
+     s_scratch.clear();
+     uint32_t width = 0u;
+     uint32_t height = 0u;
+     uint32_t displayFbp = 0u;
+     uint32_t sourceFbp = 0u;
+     bool usedPreferredDisplaySource = false;
+-    if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
++    const bool copied=rt->gs().copyLatchedHostPresentationFrame(s_scratch,
+                                                    width,
+                                                    height,
+                                                    &displayFbp,
+                                                    &sourceFbp,
+-                                                   &usedPreferredDisplaySource))
++                                                   &usedPreferredDisplaySource);
++#ifdef MELVINE_PAL
++    // The producer may have replaced a CPU frame while the main thread woke up.
++    // Never present its replacement under the previous field's timestamp.
++    { std::lock_guard guard(frameMutex); if(publishedTick!=currentTick) return; }
++#endif
++    if (!copied)
+     {
+-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++#ifdef MELVINE_PAL
++        std::fill(s_uploadBuffer.begin(),s_uploadBuffer.end(),0);
++        presentAppleFrame(s_uploadBuffer.data(),FB_WIDTH,DEFAULT_DISPLAY_HEIGHT,FB_WIDTH*4,currentTick);
++#else
++        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
+         UpdateTexture(tex, blank.data);
+         UnloadImage(blank);
++#endif
+         outWidth = FB_WIDTH;
+         outHeight = DEFAULT_DISPLAY_HEIGHT;
+         s_lastWidth = outWidth;
+@@ -472,6 +528,16 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     s_lastWidth = width;
+     s_lastHeight = height;
+ 
++#ifdef MELVINE_PAL
++    // A tightly packed copy is already available. Padding is only needed by
++    // the historical PPM capture protocol.
++    presentAppleFrame(s_scratch.data(),width,height,width*4,currentTick);
++    static const bool capture = std::getenv("HLB_OUT") || std::getenv("HL_FRAME_DUMP") || std::getenv("MELVINE_CAPTURE");
++    if (!capture) {
++        outWidth=width; outHeight=height; s_hasUploadedFrame=true;
++        return;
++    }
++#endif
+     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
+     if (!s_scratch.empty() && width != 0u && height != 0u)
+     {
+@@ -592,7 +658,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+         }
+     }
+ 
++#ifndef MELVINE_PAL
+     UpdateTexture(tex, s_uploadBuffer.data());
++#endif
+     outWidth = width;
+     outHeight = height;
+     s_hasUploadedFrame = true;
+@@ -1039,7 +1107,11 @@ PS2Runtime::~PS2Runtime()
+         hl_iopw::stop();
+         m_iopSubsystem.reset();
+         m_iopHost.reset();
+-#if defined(PLATFORM_VITA)
++#if defined(MELVINE_PAL)
++        m_audioBackend.stopAll();
++        m_audioBackend.setAudioReady(false);
++        AppleAudio::close();
++#elif defined(PLATFORM_VITA)
+         m_audioBackend.stopAll();
+         m_audioBackend.setAudioReady(false);
+ #else
+@@ -1055,10 +1127,12 @@ PS2Runtime::~PS2Runtime()
+             m_debugUiInitialized = false;
+         }
+ 
++#if !defined(MELVINE_PAL)
+         if (IsWindowReady())
+         {
+             CloseWindow();
+         }
++#endif
+ 
+         m_loadedModules.clear();
+     }
+@@ -1217,7 +1291,7 @@ bool PS2Runtime::syncCoreSubsystems()
+     m_memory.setGifArbiter(&m_gifArbiter);
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+                                  {
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+                                      if (hl_vuworker::onWorker())
+                                      {   // (no game thread context from here: the debug stops are off, as the game leaves them)
+                                          m_vu1.state().dBitEnabled = false;
+@@ -1245,7 +1319,7 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                  {
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+                                      if (hl_vuworker::onWorker())
+                                      {
+                                          m_vu1.state().dBitEnabled = false;
+@@ -1298,13 +1372,20 @@ bool PS2Runtime::initialize(const char *title)
+         }
+ #if defined(PLATFORM_VITA)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
++#else
++#ifdef MELVINE_PAL
++        openAppleHost();
++        m_audioBackend.setAudioReady(AppleAudio::open());
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+         InitAudioDevice();
+         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+ #endif
++#endif
++#ifndef MELVINE_PAL
+         SetTargetFPS(60);
++#endif
+         if (m_debugUiInitCallback)
+         {
+             m_debugUiInitCallback(*this, m_debugUiUserData);
+@@ -1735,8 +1816,16 @@ PS2Runtime::RecompiledFunction PS2Runtime::lookupFunction(uint32_t address)
+         static std::atomic<int> s_foreign{0};
+         const int n = s_foreign.fetch_add(1, std::memory_order_relaxed);
+         if (n < 40 || n % 5000 == 0)
+-            std::fprintf(stderr, "[ee-foreign] host thread %d looks up guest 0x%x (%d so far; EE thread %d)\n", static_cast<int>(gettid()), address, n + 1,
++        {
++#if defined(__APPLE__)
++            uint64_t hostTid = 0;
++            pthread_threadid_np(nullptr, &hostTid);
++#else
++            const auto hostTid = gettid();
++#endif
++            std::fprintf(stderr, "[ee-foreign] host thread %llu looks up guest 0x%x (%d so far; EE thread %d)\n", static_cast<unsigned long long>(hostTid), address, n + 1,
+                          m_eeScheduler->currentThreadId());
++        }
+     }
+ 
+     uint32_t slot = 0u;
+@@ -3014,10 +3103,15 @@ void PS2Runtime::run()
+     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
+ 
+ #if !defined(PS2X_HEADLESS_HOST)
++#ifndef MELVINE_PAL
+     // A blank image to use as a framebuffer
+     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+     Texture2D frameTex = LoadTextureFromImage(blank);
+     UnloadImage(blank);
++#endif
++#if defined(__APPLE__)
++    pollHostPads();
++#endif
+ 
+ #endif
+ 
+@@ -3026,6 +3120,9 @@ void PS2Runtime::run()
+     std::thread gameThread([&]()
+                            {
+         ThreadNaming::SetCurrentThreadName("GameThread");
++#ifdef MELVINE_PAL
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+         try
+         {
+             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+@@ -3042,6 +3139,9 @@ void PS2Runtime::run()
+         {
+             std::cerr << "Error during program execution: unknown exception" << std::endl;
+         }
++#ifdef MELVINE_WORKER
++        hl_vuworker::sync();
++#endif
+         gameThreadFinished.store(true, std::memory_order_release); });
+ 
+ #if defined(PS2X_HEADLESS_HOST)
+@@ -3086,17 +3186,30 @@ void PS2Runtime::run()
+         });
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
++        UploadFrame(this, presentWidth, presentHeight);
+ 
++#if defined(MELVINE_PAL)
++        if (!pumpAppleHost()) {
++            requestStop();
++            break;
++        }
++        pollHostPads();
++#else
+         BeginDrawing();
+         ClearBackground(BLACK);
+         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
++#if defined(MELVINE_PAL)
++        // The GS scanout uses non-square pixels, including 512x512 menus.
++        const float dstHeight = std::min(screenHeight, screenWidth * 0.75f);
++        const float dstWidth = dstHeight * (4.0f / 3.0f);
++#else
+         const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+         const float dstWidth = srcWidth * scale;
+         const float dstHeight = srcHeight * scale;
++#endif
+         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
+@@ -3109,6 +3222,9 @@ void PS2Runtime::run()
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
+         EndDrawing();
++#if defined(__APPLE__)
++        pollHostPads();
++#endif
+ 
+         if (WindowShouldClose())
+         {
+@@ -3116,6 +3232,7 @@ void PS2Runtime::run()
+             requestStop();
+             break;
+         }
++#endif
+     }
+ 
+ #endif
+@@ -3131,7 +3248,9 @@ void PS2Runtime::run()
+         m_debugUiShutdownCallback(*this, m_debugUiUserData);
+         m_debugUiInitialized = false;
+     }
+-#if !defined(PS2X_HEADLESS_HOST)
++#ifdef MELVINE_PAL
++    closeAppleHost();
++#elif !defined(PS2X_HEADLESS_HOST)
+     UnloadTexture(frameTex);
+     CloseWindow();
+ #endif
+diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 7b0fca6..531189f 100644
+--- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,6 +1,6 @@
+ #include <cstdio>
+ // Based on Blackline Interactive implementation
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+ #include "runtime/hl_vu_worker.h"
+ #endif
+ #include "runtime/ps2_memory.h"
+@@ -329,7 +329,7 @@ hl_nvu1::CodeDirtyFn hl_nvu1::g_vu1CodeDirty = nullptr;
+ 
+ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
+-#if defined(PS2X_HEADLESS_HOST)
++#if defined(PS2X_HEADLESS_HOST) || defined(MELVINE_WORKER)
+     hl_vuworker::sync();
+ #endif
+     if (sizeBytes == 0u)

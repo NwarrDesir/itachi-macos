@@ -1,0 +1,119 @@
+--- a/recomp/android/spu2/hl_spu2.cpp
++++ b/recomp/android/spu2/hl_spu2.cpp
+@@ -1,3 +1,4 @@
++// macOS adaptation of HiddenLeaf 1d64323, recomp/android/spu2/hl_spu2.cpp.
+ // The SPU2 of ARMSX2 (PCSX2's, with its NEON reverb) under ps2xIOP. Its sources compile unchanged against compat/; this file
+ // is the part of pcsx2/SPU2/spu2.cpp that is not about PCSX2's output stream and settings, and the ties to the IOP: its
+ // registers, DMA channels 4 and 7, its interrupts, its clock. Everything runs on the thread of the IOP.
+@@ -17,8 +18,8 @@
+ 
+ #include "emulator/core/iop_memory.h"
+ 
+-#include <SDL3/SDL.h>
+-#include "../host/hl_game.h"
++#include "AppleAudio.h"
++#include "hl_game.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -49,9 +50,8 @@
+     const uint64_t *s_cycles = nullptr;
+     uint32_t s_irqs = 0;
+ 
+-    // ---- the output: 48 kHz stereo to SDL. The samples come in bursts (the IOP advances with the game's work inside each
++    // ---- the output: 48 kHz stereo to Core Audio. The samples come in bursts (the IOP advances with the game's work inside each
+     // vsync), so the stream holds some back before it starts, and again after running dry.
+-    SDL_AudioStream *s_stream = nullptr;
+     std::atomic<bool> s_muted{false};
+     constexpr uint32_t kChunkFrames = 256u;
+     constexpr int kBytesPerFrame = 2 * static_cast<int>(sizeof(float));
+@@ -95,15 +95,15 @@
+             if (++s_chunks == 48000u / kChunkFrames)
+             {
+                 std::fprintf(stderr, "[snd] rms %.4f peak %.3f queued %d playing %d\n", std::sqrt(s_sum / (s_chunks * s_chunk.size())), s_peak,
+-                             s_stream ? SDL_GetAudioStreamQueued(s_stream) : -1, s_playing ? 1 : 0);
++                             AppleAudio::ready() ? AppleAudio::queuedBytes() : -1, s_playing ? 1 : 0);
+                 s_peak = 0.0f;
+                 s_sum = 0.0;
+                 s_chunks = 0u;
+             }
+         }
+-        if (!s_stream)
++        if (!AppleAudio::ready())
+             return;
+-        const int queued = SDL_GetAudioStreamQueued(s_stream);
++        const int queued = AppleAudio::queuedBytes();
+         // HL_SPU2_REC=<file>: the sound that goes to the device, as 48 kHz stereo 16-bit, on the wall clock: while the device's
+         // queue ran dry the speaker played nothing, and so many zeros go in, so the file plays as the speaker did. The log says
+         // when its first sample is ([snd-rec] start, epoch ms), for putting it under a screen recording.
+@@ -150,13 +150,13 @@
+             return; // (the online match's way to the character select, run fast and unheard)
+         if (s_playing && queued == 0)
+         {
+-            SDL_PauseAudioStreamDevice(s_stream);
++            AppleAudio::pause(true);
+             s_playing = false;
+         }
+-        SDL_PutAudioStreamData(s_stream, s_chunk.data(), static_cast<int>(s_chunk.size() * sizeof(float)));
+-        if (!s_playing && SDL_GetAudioStreamQueued(s_stream) >= kStartBytes)
++        AppleAudio::submit(s_chunk.data(), kChunkFrames);
++        if (!s_playing && AppleAudio::queuedBytes() >= kStartBytes)
+         {
+-            SDL_ResumeAudioStreamDevice(s_stream);
++            AppleAudio::pause(false);
+             s_playing = true;
+         }
+         // Hold the queue near kTargetBytes by playing up to 1% faster or slower. Without it the queue settles wherever the
+@@ -170,11 +170,11 @@
+         {
+             constexpr float kTargetBytes = 48000.0f * kBytesPerFrame * 80.0f / 1000.0f; // (60 ms ran nearly dry at the films' ends)
+             static float s_avg = kTargetBytes, s_ratio = 1.0f;
+-            s_avg += (static_cast<float>(SDL_GetAudioStreamQueued(s_stream)) - s_avg) * (1.0f / 190.0f);
++            s_avg += (static_cast<float>(AppleAudio::queuedBytes()) - s_avg) * (1.0f / 190.0f);
+             const float ratio = 1.0f + std::clamp((s_avg - kTargetBytes) / kTargetBytes * 0.01f, -0.01f, 0.01f);
+             if (std::fabs(ratio - s_ratio) >= 0.0005f)
+             {
+-                SDL_SetAudioStreamFrequencyRatio(s_stream, ratio);
++                AppleAudio::rate(ratio);
+                 s_ratio = ratio;
+             }
+         }
+@@ -468,32 +468,24 @@
+     if (const char *value = std::getenv("HL_SPU2"); value && value[0] == '0')
+         return;
+     ps2x::iop::detail::g_spu2 = &kHooks;
+-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
+-    {
+-        std::fprintf(stderr, "[spu2] no audio: %s\n", SDL_GetError());
+-        return;
+-    }
+-    const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, static_cast<int>(SPU2::SAMPLE_RATE)};
+-    s_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+-    if (!s_stream)
+-        std::fprintf(stderr, "[spu2] no audio stream: %s\n", SDL_GetError());
++
+ }
+ 
+ // The online match's way into the character select (hl_online.cpp): the game runs there fast, its menus unheard.
+ void hl_spu2_mute(bool muted)
+ {
+     s_muted.store(muted, std::memory_order_relaxed);
+-    if (muted && s_stream)
+-        SDL_ClearAudioStream(s_stream);
++    if (muted && AppleAudio::ready())
++        AppleAudio::clear();
+ }
+ 
+ // The panel's pause: the queued sound stays where it is.
+ void hl_spu2_pause(bool paused)
+ {
+-    if (!s_stream || !s_playing)
++    if (!AppleAudio::ready() || !s_playing)
+         return;
+     if (paused)
+-        SDL_PauseAudioStreamDevice(s_stream);
++        AppleAudio::pause(true);
+     else
+-        SDL_ResumeAudioStreamDevice(s_stream);
++        AppleAudio::pause(false);
+ }
