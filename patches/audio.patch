@@ -48,7 +48,8 @@
          // when its first sample is ([snd-rec] start, epoch ms), for putting it under a screen recording.
 @@ -150,13 +150,13 @@
              return; // (the online match's way to the character select, run fast and unheard)
-         if (s_playing && queued == 0)
+-        if (s_playing && queued == 0)
++        if (s_playing && queued == 0 && AppleAudio::starved())
          {
 -            SDL_PauseAudioStreamDevice(s_stream);
 +            AppleAudio::pause(true);

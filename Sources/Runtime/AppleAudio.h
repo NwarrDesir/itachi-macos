@@ -7,6 +7,7 @@ bool open();
 void close();
 bool ready();
 int queuedBytes();
+bool starved();
 void submit(const float* stereo, unsigned frames);
 void pause(bool paused);
 void clear();

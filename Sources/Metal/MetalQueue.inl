@@ -34,8 +34,8 @@ struct MetalQueue {
 
     unsigned append(const void* src, size_t len) {
         unsigned offset = data.size();
-        data.resize(offset + len);
-        memcpy(data.data() + offset, src, len);
+        auto bytes = static_cast<const uint8_t*>(src);
+        data.insert(data.end(), bytes, bytes + len);
         return offset;
     }
     AddressGS address(const FastSwizzle& sw, bool texture = false) {
@@ -46,6 +46,15 @@ struct MetalQueue {
     }
     bool trace = false;
     void flush(std::source_location where = std::source_location::current()) {
+        send(false, where);
+        if (inFlight)
+            gpu->synchronize();
+        inFlight = false;
+        color = {};
+        depth = {};
+    }
+    bool inFlight = false;
+    void send(bool more, std::source_location where = std::source_location::current()) {
         if (trace && !active.empty())
             fprintf(stderr, "Batch %s %u count=%zu rows=%zu bytes=%zu\n", where.function_name(), where.line(),
                     draws.size(), rows.size(), data.size());
@@ -59,15 +68,14 @@ struct MetalQueue {
                 bin.clear();
             }
             gpu->submit(tiles.data(), tiles.size(), indices.data(), indices.size(), rows.data(), rows.size(),
-                        draws.data(), draws.size(), data.data(), data.size());
+                        draws.data(), draws.size(), data.data(), data.size(), more);
+            inFlight = more;
             ++batches;
             primitives += draws.size();
             tiles.clear();
             indices.clear();
             active.clear();
         }
-        color = {};
-        depth = {};
         draws.clear();
         rows.clear();
         data.clear();
@@ -79,7 +87,7 @@ struct MetalQueue {
         return s.basePage + (y >> s.yShift) * s.pagesPerRow + (x >> s.xShift);
     }
     void upload(const GSTransferCommand& t) {
-        if (draws.empty())
+        if (color.first == 512)
             return;
         FastSwizzle sw;
         const auto& b = t.bitbltbuf;
@@ -128,12 +136,15 @@ struct MetalQueue {
             if (touches(source.first, source.last))
                 flush();
         }
-        if (!draws.empty() &&
+        if (color.first != 512 &&
             (color.first != fb.first || colorType != ctx.frame.psm || stride != out.fb.pagesPerRow ||
              (out.needZ && depth.first != 512 && (depth.first != zb.first || depthType != ctx.zbuf.psm)) ||
              depth.overlaps(fb) || color.overlaps(zb) || data.size() > 16 * 1024 * 1024 ||
              rows.size() > 500000 || draws.size() > 65535))
             flush();
+        // Keep the page ranges until flush: a later texture can read an earlier chunk.
+        if (rows.size() >= 32768 && !fb.first && out.fb.pagesPerRow == 8 && presentation::detail() > 1)
+            send(true);
         colorType = ctx.frame.psm;
         stride = out.fb.pagesPerRow;
         if (out.needZ) {

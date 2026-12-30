@@ -14,7 +14,8 @@ export ISO
 app:
 	@python3 -B scripts/build.py
 
-test: build/tests/duel build/tests/menu build/tests/clock
+test: build/tests/audio build/tests/duel build/tests/menu build/tests/clock
+	build/tests/audio
 	build/tests/duel
 	build/tests/menu
 	build/tests/clock
@@ -29,7 +30,10 @@ build/tests:
 build/tests/duel: Tests/Duel.cpp Sources/Online/Duel.h | build/tests
 	$(CXX) $(FLAGS) $< -o $@
 
-build/tests/clock: Tests/Clock.cpp Sources/Runtime/PalPresentationClock.h | build/tests
+build/tests/audio: Tests/Audio.cpp Sources/Runtime/AudioStream.h | build/tests
+	$(CXX) $(FLAGS) $< -o $@
+
+build/tests/clock: Tests/Clock.cpp Sources/Runtime/PalPresentationClock.h Sources/Runtime/PalFrameQueue.h Sources/Metal/MetalSurface.h | build/tests
 	$(CXX) $(FLAGS) $< -o $@
 
 build/tests/menu: Tests/Lobby.mm $(HOST) $(HEADERS) | build/tests

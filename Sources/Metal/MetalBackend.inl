@@ -217,11 +217,77 @@ class MelvineMetal final : public GSRasterBackend {
         if (reference)
             reference->BeginTransfer(t);
     }
+    // Linear pixels on the bus, swizzled pixels in VRAM. A run stops at a page or row boundary.
+    template<unsigned bits>
+    void uploadPages(const uint8_t* src, unsigned bytes) {
+        const auto& t = gs.m_transfer;
+        auto& state = gs.m_transferState;
+        FastSwizzle sw;
+        if (!sw.init(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, std::max(1u, unsigned(t.bitbltbuf.dbw)))) {
+            gs.UploadImage(src, bytes);
+            return;
+        }
+        const unsigned width = t.trxreg.rrw;
+        const unsigned remaining = state.totalPixels - state.copiedPixels;
+        const unsigned count = std::min<uint64_t>(remaining, uint64_t(bytes) * 8 / bits);
+        if (!count)
+            return;
+        unsigned col = state.copiedPixels % width;
+        unsigned y = t.trxpos.dsay + state.copiedPixels / width;
+        for (unsigned i = 0; i < count;) {
+            const unsigned x = t.trxpos.dsax + col;
+            const unsigned page = sw.basePage + (y >> sw.yShift) * sw.pagesPerRow + (x >> sw.xShift);
+            const unsigned offset = page * sw.pagePixels;
+            const auto* row = sw.table + ((y & sw.yMask) << sw.xShift) + (x & sw.xMask);
+            const unsigned n = std::min({count - i, width - col, sw.xMask + 1 - (x & sw.xMask)});
+            for (unsigned j = 0; j < n; ++j) {
+                unsigned pixel = offset + row[j];
+                if constexpr (bits == 4) {
+                    unsigned value = (src[(i + j) >> 1] >> (((i + j) & 1) * 4)) & 15;
+                    auto& dst = gs.m_vram[(pixel >> 1) & kVramByteMask];
+                    unsigned shift = (pixel & 1) * 4;
+                    dst = (dst & ~(15u << shift)) | (value << shift);
+                } else if constexpr (bits == 8) {
+                    gs.m_vram[pixel & kVramByteMask] = src[i + j];
+                } else {
+                    memcpy(gs.m_vram + ((pixel * 4) & kVramByteMask), src + (i + j) * 4, 4);
+                }
+            }
+            i += n;
+            col += n;
+            if (col == width) {
+                col = 0;
+                ++y;
+            }
+        }
+        state.copiedPixels += count;
+        if (count == remaining) {
+            // The GS leaves the cursor on the last packed byte for T4.
+            if constexpr (bits == 4) {
+                unsigned last = state.copiedPixels - 1 - ((count - 1) & 1);
+                state.x = t.trxpos.dsax + last % width;
+                state.y = t.trxpos.dsay + last / width;
+            }
+            state.totalPixels = 0;
+            state.direction = 3;
+        } else {
+            state.x = t.trxpos.dsax + col;
+            state.y = y;
+        }
+    }
     void UploadImage(const uint8_t* data, uint32_t size) override {
         std::lock_guard lock(gate);
         finishCopies();
         queue.upload(gs.m_transfer);
-        gs.UploadImage(data, size);
+        if (data && size && gs.m_vram && gs.m_transferState.direction == 0 &&
+            gs.m_transferState.totalPixels && gs.m_transfer.trxreg.rrw) {
+            switch (gs.m_transfer.bitbltbuf.dpsm) {
+            case GS_PSM_T4: uploadPages<4>(data, size); break;
+            case GS_PSM_T8: uploadPages<8>(data, size); break;
+            case GS_PSM_CT32: uploadPages<32>(data, size); break;
+            default: gs.UploadImage(data, size); break;
+            }
+        }
         if (reference)
             reference->UploadImage(data, size);
     }

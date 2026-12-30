@@ -23,6 +23,44 @@ static int checkSurfaces() {
     auto gpu = makeMetalBackend();
     cpu.Initialize(a.data(), a.size());
     gpu->Initialize(b.data(), b.size());
+    // Split uploads at odd offsets, across page boundaries and across the end of VRAM.
+    for (auto format : {GS_PSM_T4, GS_PSM_T8, GS_PSM_CT32}) {
+        for (auto width : {63u, 128u, 259u}) {
+            GSTransferCommand t{};
+            t.direction = 0;
+            t.bitbltbuf.dbp = 16349;
+            t.bitbltbuf.dbw = 6;
+            t.bitbltbuf.dpsm = format;
+            t.trxpos.dsax = 9;
+            t.trxpos.dsay = 57;
+            t.trxreg.rrw = width;
+            t.trxreg.rrh = 139;
+            std::vector<uint8_t> pixels(4099);
+            cpu.BeginTransfer(t);
+            gpu->BeginTransfer(t);
+            for (unsigned i = 0; i < 80; ++i) {
+                for (auto& byte : pixels) {
+                    word = word * 1664525u + 1013904223u;
+                    byte = word >> 24;
+                }
+                unsigned n = i == 0 ? 13 : pixels.size();
+                cpu.UploadImage(pixels.data(), n);
+                gpu->UploadImage(pixels.data(), n);
+                auto x = cpu.GetTransferSnapshot(), y = gpu->GetTransferSnapshot();
+                if (x.x != y.x || x.y != y.y || x.direction != y.direction ||
+                    x.copiedPixels != y.copiedPixels || x.totalPixels != y.totalPixels || a != b) {
+                    std::fprintf(stderr, "Transfer mismatch, format %u width %u packet %u\n",
+                                 unsigned(format), width, i);
+                    return 1;
+                }
+                if (x.direction == 3)
+                    break;
+            }
+            if (gpu->GetTransferSnapshot().direction != 3)
+                return 1;
+        }
+    }
+    std::fprintf(stderr, "T4, T8 and CT32 page uploads passed\n");
     GSPrimitiveBatch spr{};
     auto& s = spr.state;
     auto& c = s.context;
@@ -132,6 +170,22 @@ static int checkSurfaces() {
             return 1;
         }
     }
+    for (auto format : {GS_PSM_Z16, GS_PSM_Z16S, GS_PSM_Z24, GS_PSM_Z32}) {
+        c.zbuf.psm = format;
+        s.prim.tme = false;
+        c.test = 0x50000;
+        for (auto z : {0xffff1234u, 0xffffu, 0xffeeffu, 0xffeeffu, 0x1234u}) {
+            hi.z = z;
+            hi.r = z >> 16;
+            cpu.Submit(spr);
+            gpu->Submit(spr);
+        }
+        gpu->Flush();
+        if (a != b) {
+            std::fprintf(stderr, "Depth overdraw mismatch %u\n", unsigned(format));
+            return 1;
+        }
+    }
     std::fprintf(stderr, "Metal field copy, 3 scanouts, Z24 and 16 alpha cases passed\n");
     return 0;
 }
@@ -208,6 +262,39 @@ static int checkDetail() {
     clear.vertices[1].x = 512;
     clear.vertices[1].y = 448;
     clear.vertices[1].r = clear.vertices[1].g = clear.vertices[1].b = 0;
+    // Exceed the in-flight slots, then read the result as a texture.
+    auto stripe = clear;
+    stripe.vertices[1].x = 2;
+    stripe.state.context.test = 0x20000;
+    stripe.state.context.zbuf.zmask = true;
+    GSCpuBackend reference;
+    auto expectedVRAM = vram;
+    reference.Initialize(expectedVRAM.data(), expectedVRAM.size());
+    for (unsigned i = 0; i < 740; ++i) {
+        stripe.vertices[0].x = i % 255 * 2;
+        stripe.vertices[1].x = stripe.vertices[0].x + 2;
+        stripe.vertices[1].r = i & 255;
+        reference.Submit(stripe);
+        gpu->Submit(stripe);
+    }
+    auto read = stripe;
+    read.state.context.frame.fbp = 112;
+    read.state.prim.fst = read.state.prim.tme = true;
+    read.state.context.tex0.tbw = 8;
+    read.state.context.tex0.tcc = 1;
+    read.state.textureWidth = read.state.textureHeight = 512;
+    read.vertices[0].x = 0;
+    read.vertices[1].x = 512;
+    read.vertices[1].u = 512 * 16;
+    read.vertices[1].v = 448 * 16;
+    read.vertices[1].r = 128;
+    reference.Submit(read);
+    gpu->Submit(read);
+    gpu->Flush();
+    if (expectedVRAM != vram || vram[0] == 0) {
+        std::fprintf(stderr, "Pipelined VRAM mismatch\n");
+        return 1;
+    }
     gpu->Submit(clear);
     GSPrimitiveBatch triangle = clear;
     triangle.vertexCount = 3;

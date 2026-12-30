@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "GSDevice.h"
+#include "../Runtime/PalFrameQueue.h"
 #include "../Runtime/Presentation.h"
 #include <stdexcept>
 #include <unistd.h>
@@ -16,13 +17,21 @@ struct AppleGPU final : MetalDevice {
     MetalSurfacePtr presentedScene;
     bool produced = false;
     unsigned scale = 1;
-    // Three drawables, one pending field, one being drawn.
-    MetalSurfacePtr pool[5];
+    // Three drawables, the AppKit handoff, the current field and the next scanout.
+    MetalSurfacePtr pool[3 + PalFrameQueue::capacity + 2];
     id<MTLBuffer> memory;
     // The detail queue can outlive the GS page it reads.
     struct Batch {
         id<MTLBuffer> inputs[5]{};
-        id<MTLCommandBuffer> pending = nil;
+        id<MTLCommandBuffer> native = nil, pending = nil;
+        void waitNative() {
+            if (!native)
+                return;
+            [native waitUntilCompleted];
+            if (native.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error(native.error.localizedDescription.UTF8String ?: "Échec du rendu Metal");
+            native = nil;
+        }
         void finish() {
             if (!pending)
                 return;
@@ -33,7 +42,8 @@ struct AppleGPU final : MetalDevice {
             pending = nil;
         }
     };
-    Batch batches[4];
+    static constexpr unsigned batchCount = 8;
+    Batch batches[batchCount];
     unsigned nextBatch = 0;
     uint8_t* host = nullptr;
 
@@ -99,7 +109,16 @@ struct AppleGPU final : MetalDevice {
         }
     }
 
+    ~AppleGPU() override {
+        for (auto& batch : batches)
+            [batch.native waitUntilCompleted];
+    }
+    void synchronize() override {
+        for (auto& batch : batches)
+            batch.waitNative();
+    }
     void bind(uint8_t* vram) override {
+        synchronize();
         host = vram;
         memory = nil;
         if (!(uintptr_t(host) % getpagesize()))
@@ -184,7 +203,7 @@ struct AppleGPU final : MetalDevice {
 
     void submit(const TileGS* tiles, size_t count, const unsigned* indices, size_t indexCount,
                 const SpanGS* rows, size_t rowCount, const DrawGS* draws, size_t drawCount,
-                const uint8_t* data, size_t bytes) override {
+                const uint8_t* data, size_t bytes, bool more) override {
         @autoreleasepool {
             if (memory.contents != host)
                 memcpy(memory.contents, host, sizeGS);
@@ -195,6 +214,7 @@ struct AppleGPU final : MetalDevice {
             [enc setComputePipelineState:pipeline];
             [enc setBuffer:memory offset:0 atIndex:0];
             auto& batch = batches[nextBatch];
+            batch.waitNative();
             batch.finish();
             auto& inputs = batch.inputs;
             auto bindInput = [&](unsigned i, const auto* src, size_t n) {
@@ -306,11 +326,13 @@ struct AppleGPU final : MetalDevice {
                 [shade endEncoding];
                 [high commit];
                 batch.pending = high;
-                nextBatch = (nextBatch + 1) % 4;
+                nextBatch = (nextBatch + 1) % batchCount;
             }
-            [cmd waitUntilCompleted];
-            if (cmd.status != MTLCommandBufferStatusCompleted)
-                throw std::runtime_error(cmd.error.localizedDescription.UTF8String ?: "Échec du rendu Metal");
+            batch.native = cmd;
+            // Only page-aligned shared VRAM can stay on the GPU between chunks.
+            if (more && scene && memory.contents == host)
+                return;
+            synchronize();
             if (presentationCommand) {
                 [presentationCommand commit];
                 presentedScene->ready = presentationCommand;

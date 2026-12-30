@@ -1,65 +1,20 @@
 #import <AVFoundation/AVFoundation.h>
 #include "AppleAudio.h"
+#include "AudioStream.h"
 #include <algorithm>
 #include <atomic>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace AppleAudio {
 namespace {
-constexpr unsigned capacity = 16384;
-struct Stereo {
-    float l, r;
-};
-struct Stream {
-    Stereo samples[capacity]{};
-    alignas(64) std::atomic<uint64_t> in{0};
-    alignas(64) std::atomic<uint64_t> out{0}, discard{0};
-    std::atomic<bool> paused{true};
-    std::atomic<float> speed{1};
-    double fraction = 0;
-    uint64_t rendered = 0, underflows = 0;
-
-    // One writer on the IOP thread. Only the Core Audio callback advances out.
-    OSStatus render(AudioBufferList* buffers, unsigned frames) {
-        if (buffers->mNumberBuffers != 2)
-            return kAudio_ParamError;
-        auto left = static_cast<float*>(buffers->mBuffers[0].mData);
-        auto right = static_cast<float*>(buffers->mBuffers[1].mData);
-        uint64_t pos = out.load(std::memory_order_relaxed);
-        auto cut = discard.load(std::memory_order_acquire);
-        if (cut > pos) {
-            pos = cut;
-            fraction = 0;
-        }
-        auto end = in.load(std::memory_order_acquire);
-        auto ratio = speed.load(std::memory_order_relaxed);
-        unsigned i = 0;
-        if (!paused.load(std::memory_order_acquire)) {
-            while (i < frames && pos + 1 < end) {
-                Stereo a = samples[pos % capacity], b = samples[(pos + 1) % capacity];
-                left[i] = a.l + float(fraction) * (b.l - a.l);
-                right[i] = a.r + float(fraction) * (b.r - a.r);
-                fraction += ratio;
-                unsigned consumed = unsigned(fraction);
-                fraction -= consumed;
-                pos += consumed;
-                ++i;
-            }
-            rendered += i;
-            if (i != frames) {
-                ++underflows;
-                pos = end;
-                fraction = 0;
-            }
-        }
-        std::fill(left + i, left + frames, 0.f);
-        std::fill(right + i, right + frames, 0.f);
-        out.store(pos, std::memory_order_release);
-        return noErr;
-    }
-} stream;
+Stream stream;
+struct AudioTiming {
+    double next = 0;
+    uint64_t callbacks = 0, jumps = 0;
+} timing;
 AVAudioEngine* engine;
 AVAudioSourceNode* source;
 AVAudioFormat* format;
@@ -80,11 +35,22 @@ bool open() {
             return true;
         engine = [AVAudioEngine new];
         format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:2];
+        const bool measure = std::getenv("MELVINE_TIMING_FROM") != nullptr;
         source = [[AVAudioSourceNode alloc]
             initWithFormat:format
-               renderBlock:^OSStatus(BOOL*, const AudioTimeStamp*, AVAudioFrameCount n,
+               renderBlock:^OSStatus(BOOL*, const AudioTimeStamp* time, AVAudioFrameCount n,
                                      AudioBufferList* buffers) {
-                   return stream.render(buffers, n);
+                   if (buffers->mNumberBuffers != 2)
+                       return kAudio_ParamError;
+                   if (measure && (time->mFlags & kAudioTimeStampSampleTimeValid)) {
+                       if (timing.callbacks && std::abs(time->mSampleTime - timing.next) > 0.5)
+                           ++timing.jumps;
+                       timing.next = time->mSampleTime + n;
+                       ++timing.callbacks;
+                   }
+                   stream.render(static_cast<float*>(buffers->mBuffers[0].mData),
+                                 static_cast<float*>(buffers->mBuffers[1].mData), n);
+                   return noErr;
                }];
         NSError* error = nil;
         auto connect = [&](AVAudioNode* node) {
@@ -125,7 +91,12 @@ void close() {
     engine = nil;
     fprintf(stderr, "[Core Audio] SPU2 frames=%llu partial buffers=%llu\n", stream.rendered,
             stream.underflows);
+    if (timing.callbacks) {
+        fprintf(stderr, "[Core Audio] callbacks=%llu jumps=%llu\n", timing.callbacks, timing.jumps);
+        timing = {};
+    }
     stream.paused = true;
+    stream.starved = false;
     stream.in = 0;
     stream.out = 0;
     stream.discard = 0;
@@ -136,6 +107,7 @@ void close() {
 void pause(bool p) { stream.paused.store(p, std::memory_order_release); }
 void clear() { stream.discard.store(stream.in.load(std::memory_order_acquire), std::memory_order_release); }
 void rate(float ratio) { stream.speed.store(std::clamp(ratio, 0.99f, 1.01f), std::memory_order_relaxed); }
+bool starved() { return stream.starved.load(std::memory_order_relaxed); }
 int queuedBytes() {
     auto start = stream.out.load(std::memory_order_acquire);
     auto end = stream.in.load(std::memory_order_acquire);

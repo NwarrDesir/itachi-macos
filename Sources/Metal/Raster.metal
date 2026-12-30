@@ -20,9 +20,7 @@ int wrapGS(int coord, uint size, uint mode, uint lo, uint hi) {
     }
 }
 int4 colorGS(uint raw) { return int4(as_type<uchar4>(raw)); }
-int4 texelGS(device const DrawGS& d, device const uchar* data, int2 uv) {
-    uint u = wrapGS(uv.x, d.tw, d.wrap, d.minu, d.maxu);
-    uint v = wrapGS(uv.y, d.th, d.wrap >> 2, d.minv, d.maxv);
+int4 texelGS(device const DrawGS& d, device const uchar* data, uint u, uint v) {
     uint p = pixel(d.tex, data, u, v);
     device const uchar* src = data + d.texture;
     uint k = d.kind;
@@ -54,26 +52,35 @@ int4 texelGS(device const DrawGS& d, device const uchar* data, int2 uv) {
                               : ((d.texa & 65536) && all(c.rgb == 0) ? 0 : int(d.texa & 255));
     return c;
 }
-int4 lerpGS(int4 a, int4 b, int t) { return (a * (256 - t) + b * t + 128) >> 8; }
+int4 lerpGS(int4 a, int4 b, int t) {
+    // The largest numerator is 255 * 256 + 128. Z24 uses a separate 32-bit path.
+    return int4((ushort4(a) * ushort(256 - t) + ushort4(b) * ushort(t) + ushort(128)) >> 8);
+}
 int4 textureGS(device const DrawGS& d, device const uchar* data, float2 uv) {
-    if (!(d.flags & 2))
-        return texelGS(d, data, int2(uv));
+    bool linear = d.flags & 2;
     float2 s = uv - 0.5f;
-    int2 cell = int2(floor(s)), f = int2((s - float2(cell)) * 256.0f);
-    int4 a = texelGS(d, data, cell);
+    int2 cell = linear ? int2(floor(s)) : int2(uv);
+    uint u = wrapGS(cell.x, d.tw, d.wrap, d.minu, d.maxu);
+    uint v = wrapGS(cell.y, d.th, d.wrap >> 2, d.minv, d.maxv);
+    int4 a = texelGS(d, data, u, v);
+    if (!linear)
+        return a;
+    int2 f = int2((s - float2(cell)) * 256.0f);
+    uint right = wrapGS(cell.x + 1, d.tw, d.wrap, d.minu, d.maxu);
+    uint bottom = wrapGS(cell.y + 1, d.th, d.wrap >> 2, d.minv, d.maxv);
     if (d.flags & 2048) {
         // Z24 rounds once, after both interpolations.
-        int4 top = a * (256 - f.x) + texelGS(d, data, cell + int2(1, 0)) * f.x;
-        int4 bottom = texelGS(d, data, cell + int2(0, 1)) * (256 - f.x) + texelGS(d, data, cell + 1) * f.x;
-        return (top * (256 - f.y) + bottom * f.y + 32768) >> 16;
+        int4 top = a * (256 - f.x) + texelGS(d, data, right, v) * f.x;
+        int4 low = texelGS(d, data, u, bottom) * (256 - f.x) + texelGS(d, data, right, bottom) * f.x;
+        return (top * (256 - f.y) + low * f.y + 32768) >> 16;
     }
     if (f.x)
-        a = lerpGS(a, texelGS(d, data, cell + int2(1, 0)), f.x);
+        a = lerpGS(a, texelGS(d, data, right, v), f.x);
     if (!f.y)
         return a;
-    int4 b = texelGS(d, data, cell + int2(0, 1));
+    int4 b = texelGS(d, data, u, bottom);
     if (f.x)
-        b = lerpGS(b, texelGS(d, data, cell + 1), f.x);
+        b = lerpGS(b, texelGS(d, data, right, bottom), f.x);
     return lerpGS(a, b, f.y);
 }
 bool passAlpha(uint t, int a) {
@@ -110,9 +117,14 @@ kernel void drawGS(device uint* native [[buffer(0)]], device const TileGS* tiles
     // Only sample zero is visible to the game.
     uint plane = 0;
     if (subpixelPass) {
-        uint group = tid / tileWidthGS;
-        plane = 1 + group % (scale * scale);
-        tid = (group / (scale * scale)) * tileWidthGS + tid % tileWidthGS;
+        // Neighbouring lanes sample the same pixel, so they usually take the same branches.
+        if (scale == 2) {
+            plane = 1 + (tid & 3);
+            tid >>= 2;
+        } else {
+            plane = 1 + tid % 9;
+            tid /= 9;
+        }
     }
     device uint* mem = subpixelPass ? samples + (plane - 1) * 1048576u : native;
     float2 sub = 0;
@@ -124,6 +136,9 @@ kernel void drawGS(device uint* native [[buffer(0)]], device const TileGS* tiles
     device const AddressGS& target = draws[rows[ids[tile.start]].draw].fb;
     uint fp = pixel(target, data, x, y);
     uint raw = mem[fp];
+    // A change of depth page, format or stride starts a new batch in MetalQueue.
+    uint zp = 0xffffffffu, depth = 0, depthFormat = 0;
+    bool depthDirty = false;
     bool dirty = false;
     uint lastFlags = 0;
     for (uint i = tile.start; i < tile.end; ++i) {
@@ -138,7 +153,7 @@ kernel void drawGS(device uint* native [[buffer(0)]], device const TileGS* tiles
             if (w0 < -1e-4f || w1 < -1e-4f || 1.0f - w0 - w1 < -1e-4f)
                 continue;
         }
-        uint z = 0, zp = 0;
+        uint z = 0;
         if (flags & 8) {
             uint frac = d.zFraction * delta;
             z = s.zWhole + d.zWhole * delta + mulhi(d.zFraction, delta) + uint(frac + s.zFraction < frac);
@@ -147,15 +162,15 @@ kernel void drawGS(device uint* native [[buffer(0)]], device const TileGS* tiles
                 z += uint(
                     int(clamp(floor(residual + d.zx * sub.x + d.zy * sub.y), -2147483520.f, 2147483520.f)));
             }
-            zp = pixel(d.zb, data, x, y);
-            uint zt = (test >> 17) & 3;
-            if (zt >= 2) {
-                uint old = d.zfmt == 2 ? uint(((device ushort*)mem)[zp]) : mem[zp];
-                if (d.zfmt == 1)
-                    old &= 0xffffff;
-                if (z < old || (zt == 3 && z == old))
-                    continue;
+            if (zp == 0xffffffffu) {
+                zp = pixel(d.zb, data, x, y);
+                depthFormat = d.zfmt;
+                depth = depthFormat == 2 ? uint(((device ushort*)mem)[zp]) : mem[zp];
             }
+            uint zt = (test >> 17) & 3;
+            uint old = depthFormat == 1 ? depth & 0xffffff : depth;
+            if (zt >= 2 && (z < old || (zt == 3 && z == old)))
+                continue;
         }
         int4 c = colorGS(d.flatColor);
         if (flags & 16)
@@ -231,11 +246,16 @@ kernel void drawGS(device uint* native [[buffer(0)]], device const TileGS* tiles
             raw = result;
         }
         if ((flags & 1024) && (fail == 4 || fail == 2)) {
-            if (d.zfmt == 2)
-                ((device ushort*)mem)[zp] = ushort(z);
-            else
-                mem[zp] = d.zfmt == 1 ? ((mem[zp] & 0xff000000) | (z & 0xffffff)) : z;
+            depthDirty = true;
+            depth = depthFormat == 2 ? uint(ushort(z)) :
+                    depthFormat == 1 ? ((depth & 0xff000000) | (z & 0xffffff)) : z;
         }
+    }
+    if (depthDirty) {
+        if (depthFormat == 2)
+            ((device ushort*)mem)[zp] = ushort(depth);
+        else
+            mem[zp] = depth;
     }
     if (dirty) {
         mem[fp] = raw;

@@ -107,7 +107,7 @@ const unsigned measureFrom = std::getenv("MELVINE_TIMING_FROM")
                                  ? unsigned(std::strtoul(std::getenv("MELVINE_TIMING_FROM"), nullptr, 10))
                                  : 0;
 std::array<std::atomic<int64_t>, 1501> displayed{};
-unsigned directFields = 0, uploadedFields = 0;
+unsigned directFields = 0, uploadedFields = 0, hiddenFields = 0;
 uint64_t pads[2];
 std::atomic<uint64_t> playerPad{0x80808080ffff7300ull};
 
@@ -410,6 +410,8 @@ static void displayAppleFrame(const void* rgba, unsigned width, unsigned height,
         static PalPresentationClock clock;
         if (measureFrom && tick >= measureFrom && tick <= measureFrom + 1500) {
             unsigned sample = unsigned(tick - measureFrom);
+            if (!(window.occlusionState & NSWindowOcclusionStateVisible))
+                ++hiddenFields;
             if (surface)
                 ++directFields;
             else
@@ -460,8 +462,8 @@ void presentAppleSurface(MetalSurfacePtr surface, uint64_t tick, uint32_t& width
 void closeAppleHost() {
     @autoreleasepool {
         if (measureFrom) {
-            std::fprintf(stderr, "[Display] measured submissions, direct=%u uploaded=%u\n", directFields,
-                         uploadedFields);
+            std::fprintf(stderr, "[Display] measured submissions, direct=%u uploaded=%u hidden=%u\n",
+                         directFields, uploadedFields, hiddenFields);
             if (auto* file = std::fopen("presented.ns", "wb")) {
                 for (auto& value : displayed) {
                     int64_t n = value.load(std::memory_order_relaxed);
