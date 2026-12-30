@@ -111,7 +111,6 @@ fragment float4 displayPixel(Out v [[stage_in]], texture2d<float> image [[textur
     float3 a = c[1][1], b = c[1][2], d = c[2][1], e = c[2][2];
     float3 lo = min(min(a, b), min(d, e)), hi = max(max(a, b), max(d, e));
     rgb = clamp(rgb, lo, hi);
-    // Interpolating four normals keeps contours steady during slow pans.
     float2 g[2][2];
     float l[4][4];
     for (int y = 0; y < 4; ++y)
@@ -124,29 +123,69 @@ fragment float4 displayPixel(Out v [[stage_in]], texture2d<float> image [[textur
                              diag - cross + 2 * (l[y + 2][x + 1] - l[y][x + 1])) *
                       0.25;
         }
-    float2 grad = mix(mix(g[0][0], g[0][1], f.x), mix(g[1][0], g[1][1], f.x), f.y);
-    float strength = dot(grad, grad);
-    if (strength > 0.0016) {
-        float2 n = grad * rsqrt(strength);
-        // Sample along the stroke to avoid bleeding into its neighbour.
+    bool ink = mode.w > 0 || (mode.z > 0 && image.sample(nearestFilter, uv).a == 0);
+    // An outline can have opposite gradients within one pixel. Average their
+    // orientations instead of cancelling them at the middle of the stroke.
+    float3 tensor = 0;
+    for (int j = 0; j < 2; ++j)
+        for (int i = 0; i < 2; ++i) {
+            float2 u = g[j][i];
+            float2 k = 1.0 - abs(float2(i, j) - f);
+            tensor += k.x * k.y * float3(u.x * u.x, u.x * u.y, u.y * u.y);
+        }
+    float energy = tensor.x + tensor.z;
+    if (energy > 0.0001) {
+        float2 angle = float2(tensor.x - tensor.z, 2 * tensor.y) / (energy + 0.0001);
         float3 edge = 0;
         float sum = 0;
         for (int y = 0; y < 4; ++y)
             for (int x = 0; x < 4; ++x) {
                 float2 r = float2(x - 1, y - 1) - f;
-                float offset = dot(r, n);
-                float weight = saturate(1.0 - 0.218 * dot(r, r) - 0.58 * offset * offset);
-                weight *= weight;
+                float across = dot(angle, float2(r.x * r.x - r.y * r.y, 2 * r.x * r.y));
+                float weight = exp2(-1.47 * dot(r, r) - 0.79 * across);
+                float2 fade = saturate(2.f - abs(r));
+                weight *= fade.x * fade.y;
                 sum += weight;
                 edge += weight * c[y][x];
             }
-        rgb = mix(rgb, edge / sum, 0.93 * smoothstep(0.0016, 0.065, strength));
+        float3 smoothEdge = edge / sum;
+        float hard = smoothstep(0.005, 0.14, energy);
+        rgb = mix(rgb, smoothEdge, smoothstep(0.0001, 0.003, energy) * (0.50 + 0.50 * hard));
     }
-    float3 mean = (a + b + d + e) * 0.25;
-    float detail = luma(rgb - mean);
-    float3 filtered = rgb;
-    rgb += detail * 0.21 * (1.0 - smoothstep(0.08, 0.42, abs(detail)));
-    rgb = clamp(rgb, min(lo, filtered), max(hi, filtered));
+    // Interpolate local colour limits to avoid jumps at texel boundaries.
+    float3 lower[2][2], upper[2][2];
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            float3 mn = lo, mx = hi;
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < 3; ++i) {
+                    mn = min(mn, c[y + j][x + i]);
+                    mx = max(mx, c[y + j][x + i]);
+                }
+            lower[y][x] = mn;
+            upper[y][x] = mx;
+        }
+    float3 low = mix(mix(lower[0][0], lower[0][1], f.x), mix(lower[1][0], lower[1][1], f.x), f.y);
+    float3 high = mix(mix(upper[0][0], upper[0][1], f.x), mix(upper[1][0], upper[1][1], f.x), f.y);
+    float3 span = high - low;
+    // Text and painted portraits are often already filtered in the atlas.
+    if (ink) {
+        constexpr sampler tap(coord::normalized, filter::linear, address::clamp_to_edge);
+        float2 h = float2(2.0 * inv.x, 0), vstep = float2(0, 2.0 * inv.y);
+        float3 surround = (image.sample(tap, uv + h).rgb + image.sample(tap, uv - h).rgb +
+                           image.sample(tap, uv + vstep).rgb + image.sample(tap, uv - vstep).rgb) * 0.25;
+        float3 relief = clamp((rgb - surround) * 0.42, -0.07, 0.07);
+        rgb += clamp(relief, low - rgb, high - rgb) * (1.0 - smoothstep(0.06, 0.45, energy));
+    }
+    float3 t = saturate((rgb - low) / max(span, 0.001));
+    float contrast = luma(span);
+    float weight = smoothstep(0.04, 0.3, contrast);
+    // Leave hard stairs to the directional filter.
+    float aliased = smoothstep(0.76, 1.10, energy / (contrast * contrast + 0.0001));
+    float width = ink ? 0.215 : 0.375;
+    weight *= 1.0 - 0.72 * aliased;
+    float3 coverage = smoothstep(0.5 - width, 0.5 + width, t);
+    rgb += span * (coverage - t) * weight * (ink ? 0.93 : 0.50);
     if (mode.z > 0) {
         constexpr sampler linearFilter(coord::normalized, filter::linear, address::clamp_to_edge);
         float3 delta = float3(light.sample(linearFilter, uv).rgb);

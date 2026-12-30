@@ -55,10 +55,14 @@ def check(folder, log):
     print(f"{queue[1]} débordements de file, {sound[2]} discontinuités sur {sound[1]} appels audio")
     if int(queue[1]) or int(sound[2]):
         raise SystemExit("Perte de trame ou rupture de la chronologie audio.")
-    if sent != 899:
-        raise SystemExit("Parcours de combat différent du relevé de référence (899 images).")
     if len(shown) != sent:
         raise SystemExit("Présentations manquantes. Garder la fenêtre visible pendant le test.")
+    # The 30 s interval includes both endpoints. Each pair shares one progressive surface.
+    paired = re.search(r"paired=(\d+)", log)
+    if not paired or sent + int(paired[1]) != len(fields):
+        raise SystemExit("Trames PAL manquantes avant la présentation.")
+    if int(display[2]) or [i for i, _ in samples] != list(range(0, len(fields), 2)):
+        raise SystemExit("Le combat doit présenter une image Metal toutes les deux trames PAL.")
     # A 50 ms gap is normal across two PAL fields at 60 Hz, never across one.
     for (i, start), (j, end) in zip(samples, samples[1:]):
         if j - i > 2 or abs((end - start) / 1e6 - 20 * (j - i)) > 17:

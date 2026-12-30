@@ -15,6 +15,8 @@ class PalFrameQueue {
         MetalSurfacePtr surface;
     };
     static constexpr unsigned capacity = 3;
+    // Three drawables, the AppKit handoff, the current field and the next scanout.
+    static constexpr unsigned surfaceCount = 3 + capacity + 2;
 
     void publish(uint64_t tick, MetalSurfacePtr surface) {
         {

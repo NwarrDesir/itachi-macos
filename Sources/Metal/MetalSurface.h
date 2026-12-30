@@ -14,6 +14,8 @@ struct MetalSurface {
     id<MTLBuffer> buffer;
     id<MTLTexture> texture;
     id<MTLCommandBuffer> ready = nil;
+    id<MTLSharedEvent> resolved = nil;
+    uint64_t generation = 0;
     id<MTLBuffer> snapshot = nil;
 };
 #endif

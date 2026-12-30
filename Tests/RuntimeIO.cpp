@@ -3,6 +3,7 @@
 #include "../Sources/Runtime/PalPresentationClock.h"
 #include "../Sources/Runtime/Presentation.h"
 #include "../Sources/Metal/MetalSurface.h"
+#include "../Sources/Runtime/PalFrameQueue.h"
 #include <fstream>
 #include "runtime/gs/gs_cpu_backend.h"
 #include <cstdio>
@@ -98,9 +99,9 @@ static int checkSurfaces() {
     req.dispfb1 = req.dispfb2 = 0x1070;
     req.display1 = req.display2 = 0x1ff9ff02048290ull;
     req.pmode = 0x7f67;
-    MetalSurfacePtr held[5];
+    MetalSurfacePtr held[PalFrameQueue::surfaceCount];
     std::vector<uint8_t> original;
-    for (unsigned field = 0; field < 6; ++field) {
+    for (unsigned field = 0; field <= std::size(held); ++field) {
         req.smode2 = field ? 1 : 0;
         req.vsyncTick = field;
         auto expected = cpu.Present(req);
@@ -110,7 +111,7 @@ static int checkSurfaces() {
         }
         MetalSurfacePtr texture;
         auto output = presentForApple(*gpu, req, texture);
-        if (field < 5) {
+        if (field < std::size(held)) {
             if (!output.pixels.empty() ||
                 !compareMetalSurface(texture, expected.pixels.data(), expected.width, expected.height)) {
                 std::fprintf(stderr, "direct texture mismatch %u\n", field);
@@ -246,7 +247,7 @@ void register_ps2_runtime_io_tests();
 
 // A scaled-up 1x image cannot reproduce partial coverage on this diagonal.
 static int checkDetail() {
-    presentation::inScene = true;
+    presentation::inScene = !std::getenv("MELVINE_TEST_MENU");
     const unsigned scale = presentation::detail();
     if (scale < 2)
         return 1;

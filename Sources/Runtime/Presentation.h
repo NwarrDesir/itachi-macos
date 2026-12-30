@@ -20,7 +20,8 @@ inline unsigned detail() {
             return 1u;
         return v && v[0] == '3' ? 3u : 2u;
     }();
-    return enhanced() && inScene.load(std::memory_order_relaxed) ? samples : 1u;
+    // Menus and fights use the same 512x448 target before the PAL field copy.
+    return enhanced() ? samples : 1u;
 }
 inline float scale() { return enhanced() ? cameraScale.load(std::memory_order_relaxed) : 1.f; }
 } // namespace presentation

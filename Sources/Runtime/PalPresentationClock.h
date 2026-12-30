@@ -18,7 +18,9 @@ class PalPresentationClock {
                 // AppKit sometimes hands us two fields together. Keep their PAL spacing.
                 // Recover excess lead slowly so two targets don't share a 60 Hz refresh.
                 const double excess = std::clamp(lead - (2 * field - margin), 0.0, 0.001);
-                target = std::max(now + margin, due - excess);
+                // A progressive pair needs time for the HD pass and the compositor.
+                const double minimumLead = tick - previousTick == 2 ? field * 0.5 : margin;
+                target = std::max(now + minimumLead, due - excess);
             } else {
                 // A pause or fast-forward invalidates the old phase.
                 target = std::max(target, previousTarget + 0.001);

@@ -107,7 +107,7 @@ const unsigned measureFrom = std::getenv("MELVINE_TIMING_FROM")
                                  ? unsigned(std::strtoul(std::getenv("MELVINE_TIMING_FROM"), nullptr, 10))
                                  : 0;
 std::array<std::atomic<int64_t>, 1501> displayed{};
-unsigned directFields = 0, uploadedFields = 0, hiddenFields = 0;
+unsigned directFields = 0, uploadedFields = 0, hiddenFields = 0, pairedFields = 0;
 uint64_t pads[2];
 std::atomic<uint64_t> playerPad{0x80808080ffff7300ull};
 
@@ -322,8 +322,11 @@ static void displayAppleFrame(const void* rgba, unsigned width, unsigned height,
         bool progressive = surface && width > 640 && presentation::enhanced();
         const auto size = layer.drawableSize;
         if (progressive && surface == lastProgressive && CGSizeEqualToSize(lastSize, size) &&
-            !captureTick(tick))
+            !captureTick(tick)) {
+            if (measureFrom && tick >= measureFrom && tick <= measureFrom + 1500)
+                ++pairedFields;
             return;
+        }
         id<CAMetalDrawable> drawable = layer.nextDrawable;
         if (!drawable)
             return;
@@ -332,7 +335,7 @@ static void displayAppleFrame(const void* rgba, unsigned width, unsigned height,
         dispatch_semaphore_t sem = nil;
         id<MTLTexture> image = nil;
         if (surface) {
-            if (surface->ready) {
+            if (surface->ready && !surface->resolved) {
                 [surface->ready waitUntilCompleted];
                 if (surface->ready.error)
                     throw std::runtime_error(surface->ready.error.localizedDescription.UTF8String);
@@ -359,7 +362,10 @@ static void displayAppleFrame(const void* rgba, unsigned width, unsigned height,
         }
         auto cmd = [displayQueue commandBuffer];
         cmd.label = @"Melvine PAL";
-        bool lit = progressive && worldLighting;
+        if (surface && surface->ready && surface->resolved)
+            [cmd encodeWaitForEvent:surface->resolved value:surface->generation];
+        bool wide = session::playing() ? duelWide : presentation::inScene.load(std::memory_order_relaxed);
+        bool lit = progressive && wide && worldLighting;
         if (lit) {
             auto light = [cmd computeCommandEncoder];
             light.label = @"Relief, lumière indirecte et diffusion";
@@ -381,9 +387,8 @@ static void displayAppleFrame(const void* rgba, unsigned width, unsigned height,
         if (!improved)
             [enc setViewport:MTLViewport{(w - 4 * scale) * .5, (h - 3 * scale) * .5, 4 * scale, 3 * scale, 0,
                                          1}];
-        bool wide = session::playing() ? duelWide : presentation::inScene.load(std::memory_order_relaxed);
         float adjustment = wide ? 0.f : std::clamp(float((0.75 * w / h - 1) * 0.27), -0.08f, 0.12f);
-        float mode[] = {improved ? 1.f : 0.f, adjustment, lit ? 1.f : 0.f, 0};
+        float mode[] = {improved ? 1.f : 0.f, adjustment, lit ? 1.f : 0.f, wide ? 0.f : 1.f};
         [enc setFragmentBytes:mode length:sizeof(mode) atIndex:0];
         [enc setRenderPipelineState:displayPipeline];
         [enc setFragmentTexture:image atIndex:0];
@@ -462,8 +467,8 @@ void presentAppleSurface(MetalSurfacePtr surface, uint64_t tick, uint32_t& width
 void closeAppleHost() {
     @autoreleasepool {
         if (measureFrom) {
-            std::fprintf(stderr, "[Display] measured submissions, direct=%u uploaded=%u hidden=%u\n",
-                         directFields, uploadedFields, hiddenFields);
+            std::fprintf(stderr, "[Display] measured submissions, direct=%u uploaded=%u hidden=%u paired=%u\n",
+                         directFields, uploadedFields, hiddenFields, pairedFields);
             if (auto* file = std::fopen("presented.ns", "wb")) {
                 for (auto& value : displayed) {
                     int64_t n = value.load(std::memory_order_relaxed);

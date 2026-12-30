@@ -17,8 +17,7 @@ struct AppleGPU final : MetalDevice {
     MetalSurfacePtr presentedScene;
     bool produced = false;
     unsigned scale = 1;
-    // Three drawables, the AppKit handoff, the current field and the next scanout.
-    MetalSurfacePtr pool[3 + PalFrameQueue::capacity + 2];
+    MetalSurfacePtr pool[PalFrameQueue::surfaceCount];
     id<MTLBuffer> memory;
     // The detail queue can outlive the GS page it reads.
     struct Batch {
@@ -334,6 +333,20 @@ struct AppleGPU final : MetalDevice {
                 return;
             synchronize();
             if (presentationCommand) {
+                // AppKit can prepare the next pass while the GPU resolves this surface.
+                if (!presentedScene->resolved)
+                    presentedScene->resolved = [gpu newSharedEvent];
+                if (auto event = presentedScene->resolved) {
+                    const uint64_t value = ++presentedScene->generation;
+                    [presentationCommand encodeSignalEvent:event value:value];
+                    [presentationCommand addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+                        if (finished.error) {
+                            fprintf(stderr, "[Metal] %s\n", finished.error.localizedDescription.UTF8String);
+                            if (event.signaledValue < value)
+                                event.signaledValue = value;
+                        }
+                    }];
+                }
                 [presentationCommand commit];
                 presentedScene->ready = presentationCommand;
             }

@@ -25,6 +25,12 @@ int main() {
         target = next;
     }
 
+    PalPresentationClock pairs;
+    pairs.schedule(8, 1.0);
+    const double delayed = pairs.schedule(10, 1.056);
+    assert(std::abs(delayed - 1.066) < 1e-8);
+    assert(std::abs(pairs.schedule(12, 1.080) - delayed - 0.040) < 1e-8);
+
     PalFrameQueue queue;
     using namespace std::chrono_literals;
     auto firstImage = std::make_shared<MetalSurface>();

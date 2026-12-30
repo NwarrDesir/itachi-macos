@@ -1,43 +1,45 @@
-# Itachi
+# CrowMirage
 
-Portage de *Naruto Shippuden: Ultimate Ninja 5* sur Mac Apple Silicon. Le jeu tourne en ARM64 avec Metal et Core Audio.
+[Français](README.fr.md) · [Contributing](CONTRIBUTING.md)
 
-## Compilation
+*Naruto Shippuden: Ultimate Ninja 5* recompiled for Apple Silicon, with Metal graphics and Core Audio.
 
-Le jeu n’est pas fourni. Chaque joueur doit disposer de sa propre ISO de la version PAL (`SLES_556.05`).
+| Character select (before) | Same frame at 2× |
+|:--:|:--:|
+| ![Previous portrait rendering](docs/images/menu-before.png) | ![Progressive portrait rendering](docs/images/menu-after.png) |
 
-- Xcode et Python 3
-- CMake 3.21 minimum et Ninja (`brew install cmake ninja`)
+## Build and play
 
-Adapter le chemin de l’ISO et lancer la compilation à la racine du dépôt.
+You'll need your own PAL ISO (`SLES_556.05`). The game isn't included.
+
+Install Xcode, Python 3, CMake 3.21 or later and Ninja. With Homebrew, `brew install cmake ninja` covers both build tools.
+
+Replace `$HOME/Games/UN5.iso` with the path to your disc image.
 
 ```sh
-make ISO="$HOME/Jeux/UN5.iso"
+git clone https://github.com/NwarrDesir/CrowMirage.git
+cd CrowMirage
+make ISO="$HOME/Games/UN5.iso"
 open build/native/Melvine.app
 ```
 
-Sans argument, `make` cherche `game.iso` à la racine du dépôt. Le premier appel à `make` télécharge les dépendances.
+The first build downloads the dependencies. If you put `game.iso` in the project root, just run `make`.
 
-## Jeu en réseau
+Use the arrow keys to navigate menus. **Return** is Start, **Space** is ✕ and **V** is △. **F9** toggles the original 4:3 view offline.
 
-Pour jouer ensemble, les deux ISO doivent avoir la même empreinte SHA-256.
+## Multiplayer
 
-En local, ouvrir **Jouer en ligne → Créer en local** et copier l’invitation avec **⌘C**. Sur l’autre Mac, choisir **Rejoindre en local** et coller l’invitation avec **⌘V**.
+Both disc images must have the same SHA-256 hash.
 
-Pour jouer sur Internet, [configurer un serveur de duels](Server/README.md).
+On the same network, choose **Jouer en ligne → Créer en local** and copy the invite with **⌘C**. On the other Mac, choose **Rejoindre en local** and paste it with **⌘V**.
 
-## Tests sans ISO
+For internet matches, [set up a duel server](Server/README.en.md).
 
-```sh
-make test
-make test-metal
-```
+## Credits
 
-## Crédits
+[PS2Recomp] provides the recompiler and runtime. The PAL tools, patches and audio bridge come from [HiddenLeaf]. The menus, camera and HUD also build on their work.
 
-[PS2Recomp] fournit le recompilateur et le moteur d’exécution. Les outils PAL, les correctifs et le pont audio viennent de [HiddenLeaf]. Les menus, la caméra et le HUD reprennent aussi une partie de ce travail.
-
-Le code du SPU2 provient de PCSX2 via [ARMSX2]. [sse2neon] permet d’utiliser les fonctions SSE sur ARM.
+The SPU2 code comes from PCSX2 via [ARMSX2]. [sse2neon] maps SSE intrinsics to ARM NEON.
 
 [PS2Recomp]: https://github.com/ran-j/PS2Recomp/tree/e5636981a1c9de368f6b71e819c3dc188dfedbf4
 [HiddenLeaf]: https://github.com/dfdx047/HiddenLeaf/tree/1d64323dfdeeda9680bfb9cd861edbd4ff2f1475
